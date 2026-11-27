@@ -162,6 +162,9 @@ fn safe_name(name: &str) -> Option<String> {
         "connection error cloud auth",
         "connection error cloud not entitled",
         "connection error host key mismatch",
+        "connection error ask not pending",
+        "connection error unsupported capability",
+        "connection error paired gateway",
     ];
     const REQUESTS: &[&str] = &[
         "message",
@@ -176,6 +179,7 @@ fn safe_name(name: &str) -> Option<String> {
         "rename",
         "clear",
         "list_sessions",
+        "answer_ask",
     ];
     let allowed = NAMES.contains(&name)
         || name.strip_prefix("mobile sync ").is_some_and(|label| {

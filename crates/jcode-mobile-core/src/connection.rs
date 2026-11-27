@@ -9,7 +9,7 @@
 //! iOS target where GPUI owns the main loop.
 
 use crate::session::{ConnectionOutput, ConnectionPhase, SessionImage};
-use jcode_sdk::{ApiEvent, ConnectOptions, ErrorKind, JcodeClient, Transport};
+use jcode_sdk::{ApiEvent, ConnectOptions, ErrorKind, JcodeClient, PairedFailure, Transport};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -84,6 +84,8 @@ pub enum Request {
     Clear { id: u64 },
     /// Refresh the account's session list (answered with `ApiEvent::Sessions`).
     ListSessions { id: u64 },
+    /// Answer an ask card; `AskResponse::default()` declines it.
+    AnswerAsk { id: u64, request_id: String, response: jcode_sdk::AskResponse },
 }
 
 enum Command {
@@ -171,6 +173,16 @@ fn classify(e: jcode_sdk::Error) -> Failure {
         ErrorKind::CloudAuth | ErrorKind::CloudNotEntitled | ErrorKind::HostKeyMismatch => {
             Failure::Fatal(e.message)
         }
+        // A revoked token, a wrong address or an untrusted certificate stay
+        // wrong however often they are retried. Name resolution, refusal and
+        // timeouts are a tailnet that is down or a Mac that is asleep.
+        ErrorKind::Paired(
+            PairedFailure::Revoked
+            | PairedFailure::WrongOrigin
+            | PairedFailure::TooOld
+            | PairedFailure::NoToken
+            | PairedFailure::Tls,
+        ) => Failure::Fatal(e.message),
         _ => Failure::Retry(e.message),
     }
 }
@@ -198,6 +210,9 @@ fn error_event(kind: &ErrorKind) -> &'static str {
         ErrorKind::CloudAuth => "connection error cloud auth",
         ErrorKind::CloudNotEntitled => "connection error cloud not entitled",
         ErrorKind::HostKeyMismatch => "connection error host key mismatch",
+        ErrorKind::AskNotPending => "connection error ask not pending",
+        ErrorKind::UnsupportedCapability => "connection error unsupported capability",
+        ErrorKind::Paired(_) => "connection error paired gateway",
     }
 }
 
@@ -250,6 +265,15 @@ impl Inbox {
 
 fn open(config: &Config, inbox: &Mutex<Inbox>, emit: &dyn Fn(ConnectionOutput)) -> jcode_sdk::Result<JcodeClient> {
     match &config.endpoint {
+        Endpoint::Cloud(account) if crate::direct::is_direct(account) => {
+            let origin = crate::direct::origin(account).unwrap_or_default();
+            let options = ConnectOptions {
+                client_name: format!("{}/{}", crate::cloud::CLIENT_NAME, env!("CARGO_PKG_VERSION")),
+                ensure_runtime: false,
+                ..Default::default()
+            };
+            JcodeClient::connect_paired_harness(origin, &account.api_key, options)
+        }
         Endpoint::Cloud(account) => {
             let progress =
                 |m: &str| emit(ConnectionOutput::Phase(ConnectionPhase::Provisioning { message: m.into() }));
@@ -375,10 +399,11 @@ fn run(
                 emit(ConnectionOutput::Event(ApiEvent::HelloOk {
                     version: jcode_sdk::api::API_VERSION_MAJOR,
                     server: client.server.clone(),
+                    runtime_identity: None,
                     capabilities: client.capabilities.clone(),
                 }));
                 let busy = session_is_busy(&session.status);
-                emit(ConnectionOutput::Event(ApiEvent::Attached { session }));
+                emit(ConnectionOutput::Event(ApiEvent::Attached { session, pending_ask_ids: None }));
                 if session_loop(&client, &sid, busy, &stream, &inbox, &emit, started, std::mem::take(&mut showed_cached)) {
                     break;
                 }
@@ -678,6 +703,7 @@ impl Request {
             Request::RenameSession { .. } => "rename",
             Request::Clear { .. } => "clear",
             Request::ListSessions { .. } => "list_sessions",
+            Request::AnswerAsk { .. } => "answer_ask",
         }
     }
 }
@@ -724,9 +750,10 @@ fn execute(client: &JcodeClient, sid: &str, request: Request) -> Option<ApiEvent
             .map(|message| Some(ApiEvent::Compacted { session_id: s(), message })),
         Request::RenameSession { title, .. } => client.rename_session(sid, title).map(|_| None),
         Request::Clear { .. } => client.clear(sid).map(|_| None),
+        Request::AnswerAsk { request_id, response, .. } => client.respond_to_ask(sid, &request_id, response).map(|_| None),
         Request::ListSessions { .. } => client
             .list_sessions_limited(SESSION_LIST_LIMIT)
-            .map(|sessions| Some(ApiEvent::Sessions { sessions })),
+            .map(|sessions| Some(ApiEvent::Sessions { sessions, workers: Default::default() })),
     };
     if let Err(e) = &result {
         record_error(&e.kind);

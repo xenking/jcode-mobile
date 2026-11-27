@@ -116,3 +116,11 @@ The Android SDK, NDK, JDK, and API 30/35 emulator images remain installed for de
 ## Contributing
 
 Small, focused changes are welcome. Include reproduction steps for bugs, describe any backend or device prerequisites, and run the relevant checks before submitting a pull request. Never commit account tokens, SSH private keys, signing credentials, or provisioning secrets.
+
+## Fork notes (xenking/jcode-mobile, keep at end for clean upstream merges)
+
+- Upstream: `1jehuang/jcode-mobile` (remote `upstream`). Jcode crates (`jcode-sdk`, `jcode-harness-api`, `jcode-voice`) are pinned to `xenking/jcode` (Harness API 1.25) instead of `1jehuang/jcode`; bump the `rev` in `Cargo.toml` and `crates/jcode-mobile-core/Cargo.toml` together and refresh `Cargo.lock`.
+- Direct connection: pair with your own daemon's Harness gateway over HTTPS (Tailscale Serve), without a Jcode Cloud account. See [Direct connection](docs/DIRECT_CONNECTION.md) for owner steps, failure messages and the compatibility table. Code: `crates/jcode-mobile-core/src/direct.rs`, `src/app/ask_card.rs`, `Endpoint::Cloud` branch in `connection.rs`.
+- Ask and approval cards (`AskRequest`): the fork's daemon never answers for the user, so the app renders the card and sends `AnswerAsk`.
+- Live probe against a private daemon: `JCODE_PROBE_ORIGIN=... JCODE_PROBE_CODE=... cargo run -p jcode-mobile-core --example direct_probe`.
+- macOS builds: `scripts/android-build.sh` picks the NDK's `darwin-x86_64` toolchain (Rosetta on Apple silicon) and needs bash 4+ (`brew install bash`) and JDK 17 (`javac --release 8`). `docs/PERFORMANCE.md` and `docs/performance.md` differ only by case; check out on a case-sensitive volume or leave the former alone.

@@ -713,7 +713,7 @@ impl MobileApp {
                 Some("Choose a session directory to inspect its Git repository.".into());
             return;
         };
-        let Some(account) = self.account.clone().filter(|_| !self.offline) else {
+        let Some(account) = self.cloud_account().filter(|_| !self.offline) else {
             self.git_info.error = Some("Connect to Jcode Cloud to inspect this repository.".into());
             return;
         };

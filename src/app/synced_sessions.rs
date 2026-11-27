@@ -556,7 +556,7 @@ impl MobileApp {
         if self.synced.loading {
             return;
         }
-        let Some(account) = self.account.clone() else {
+        let Some(account) = self.cloud_account() else {
             return;
         };
         self.synced.loading = true;

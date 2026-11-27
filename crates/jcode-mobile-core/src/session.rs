@@ -340,6 +340,17 @@ pub struct Alert {
     pub session_id: Option<String>,
 }
 
+/// A question the session is blocked on: the `ask` tool, or an approval card
+/// (MCP tool calls). Answer it with `Request::AnswerAsk`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingAsk {
+    pub request_id: String,
+    pub tool_call_id: String,
+    /// An approval for a tool call rather than a question the model asked.
+    pub approval: bool,
+    pub questions: Vec<jcode_sdk::AskQuestion>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notice {
     pub id: u64,
@@ -386,6 +397,9 @@ pub struct SessionState {
     /// Server todo state (`GetTodoState`), the TUI's pinned card source.
     /// `None` on servers without the capability; the UI then replays tool calls.
     pub todo_state: Option<jcode_sdk::todo::TodoSnapshot>,
+    /// Questions and approvals the session waits on. Cleared when the tool
+    /// call finishes or the turn ends; the daemon never answers for the user.
+    pub pending_asks: Vec<PendingAsk>,
     next_id: u64,
     /// Transcript entries that came from the last History snapshot.
     history_len: usize,
@@ -422,6 +436,7 @@ impl Default for SessionState {
             pending_interrupts: vec![],
             alerts: vec![],
             todo_state: None,
+            pending_asks: vec![],
             next_id: 1,
             history_len: 0,
         }
@@ -436,6 +451,8 @@ pub enum LocalIntent {
     DismissError,
     DismissNotice(u64),
     ClearedConversation,
+    /// The user submitted or declined this ask card.
+    AskAnswered(String),
     Reset,
 }
 
@@ -511,6 +528,7 @@ impl SessionState {
                 self.transcript.retain(|e| !e.is_queued);
                 self.pending_interrupts.clear();
             }
+            LocalIntent::AskAnswered(request_id) => self.pending_asks.retain(|a| a.request_id != request_id),
             LocalIntent::DismissError => self.error_banner = None,
             LocalIntent::DismissNotice(id) => self.notices.retain(|n| n.id != id),
             LocalIntent::ClearedConversation => {
@@ -575,6 +593,7 @@ impl SessionState {
     }
 
     fn turn_over(&mut self) {
+        self.pending_asks.clear();
         self.is_processing = false;
         self.is_reasoning = false;
         self.server_phase = None;
@@ -591,9 +610,13 @@ impl SessionState {
                     self.todo_state = Some(state);
                 }
             }
-            Attached { session } => {
+            Attached { session, pending_ask_ids } => {
                 if self.session_id.as_deref() != Some(session.session_id.as_str()) {
                     self.todo_state = None;
+                    self.pending_asks.clear();
+                }
+                if let Some(ids) = pending_ask_ids {
+                    self.pending_asks.retain(|a| ids.contains(&a.request_id));
                 }
                 if let Some(t) = session.title.clone() {
                     self.session_title = Some(t.clone());
@@ -605,7 +628,7 @@ impl SessionState {
                 self.is_processing = crate::connection::session_is_busy(&session.status);
                 self.session_id = Some(session.session_id);
             }
-            Sessions { sessions } => {
+            Sessions { sessions, .. } => {
                 self.all_sessions = sessions.iter().map(|s| s.session_id.clone()).collect();
                 self.session_list = sessions.clone();
                 for s in sessions {
@@ -675,7 +698,14 @@ impl SessionState {
                     e.tool_calls.push(self::ToolCall::new(call_id, name, ToolStatus::Running))
                 }),
             },
+            AskRequest { session_id, request_id, tool_call_id, questions, kind } => {
+                if self.session_id.as_deref().is_none_or(|s| s == session_id) {
+                    self.pending_asks.retain(|a| a.request_id != request_id);
+                    self.pending_asks.push(PendingAsk { request_id, tool_call_id, approval: !kind.is_question(), questions });
+                }
+            }
             ToolDone { call_id, name, output, error, .. } => {
+                self.pending_asks.retain(|a| a.tool_call_id != call_id);
                 let status = error.map(ToolStatus::Failed).unwrap_or(ToolStatus::Succeeded);
                 match self.find_tool(&call_id) {
                     Some(t) => {
@@ -1129,9 +1159,9 @@ mod tests {
             {"seq":4,"role":"assistant","text":"**done**"}
         ])).unwrap();
         let mut synced = synced_transcript_entries(messages);
-        let tool = |id: &str, output: &str| HistoryMessage {
+        let tool = |id: &str, output: &str| HistoryMessage { attachments: vec![], timestamp_ms: None,
             response_stats: None, role: "tool".into(), content: output.into(),
-            tool: Some(jcode_sdk::HistoryTool { id: id.into(), name: "bash".into(),
+            tool: Some(jcode_sdk::HistoryTool { ask: None, codemode: None, duration_ms: None, id: id.into(), name: "bash".into(),
                 input: serde_json::json!({"command":"ls"}) }),
         };
         let mut cloud = SessionState::default();
@@ -1219,7 +1249,7 @@ mod tests {
     #[test]
     fn fresh_history_skips_tail_indexes_but_live_reconciliation_keeps_them() {
         let mut tool = hm("tool", "output");
-        tool.tool = Some(jcode_sdk::HistoryTool {
+        tool.tool = Some(jcode_sdk::HistoryTool { ask: None, codemode: None, duration_ms: None,
             id: "call-1".into(), name: "bash".into(), input: serde_json::json!({"command":"pwd"}),
         });
         let messages = vec![hm("user", "prompt"), hm("assistant", &"answer".repeat(65536)), tool];
@@ -1274,7 +1304,7 @@ mod tests {
             let text = "界 answer **markup**".repeat(512);
             let ptr = text.as_ptr();
             let mut state = SessionState::default();
-            state.apply_history(sid(), vec![HistoryMessage {
+            state.apply_history(sid(), vec![HistoryMessage { attachments: vec![], timestamp_ms: None,
                 response_stats: None, role: role.into(), content: text, tool: None
             }], vec![]);
             assert_eq!(state.transcript[0].text.as_ptr(), ptr);
@@ -1301,7 +1331,7 @@ mod tests {
             let mut new = Duration::ZERO;
             for _ in 0..20 {
                 // Incoming message creation is outside both timed sections.
-                let messages: Vec<_> = (0..250).map(|_| HistoryMessage {
+                let messages: Vec<_> = (0..250).map(|_| HistoryMessage { attachments: vec![], timestamp_ms: None,
                     response_stats: None, role: "assistant".into(), content: template.clone(), tool: None
                 }).collect();
                 let start = Instant::now();
@@ -1326,7 +1356,7 @@ mod tests {
     fn attached_history_decodes_reasoning_and_preserves_answer_markdown() {
         let mut s = SessionState::default();
         let content = "*\u{2063}\\*\\*Adding TODO initialization\\*\\*\u{2063}*  \n\n*\u{2063}Checking `path` and C:\\work\u{2063}*  \n\nThe **answer** keeps \\*literal\\* markup.";
-        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage {
+        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage { attachments: vec![], timestamp_ms: None,
             response_stats: None, role: "assistant".into(), content: content.into(), tool: None
         }], images: vec![] });
         assert_eq!(s.transcript[0].reasoning, "**Adding TODO initialization**\n\nChecking `path` and C:\\work");
@@ -1349,7 +1379,7 @@ mod tests {
     fn user_history_is_not_interpreted_as_reasoning() {
         let mut s = SessionState::default();
         let content = "*\u{2063}literal\u{2063}*";
-        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage {
+        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage { attachments: vec![], timestamp_ms: None,
             response_stats: None, role: "user".into(), content: content.into(), tool: None
         }], images: vec![] });
         assert_eq!(s.transcript[0].text, content);
@@ -1407,7 +1437,7 @@ mod tests {
         ev(&mut s, E::TextDelta { session_id: sid(), text: "lo".into(), message_id: None });
         ev(&mut s, E::ToolStart { session_id: sid(), call_id: "t1".into(), name: "bash".into() });
         ev(&mut s, E::ToolInputDelta { session_id: sid(), call_id: "t1".into(), delta: "ls".into() });
-        ev(&mut s, E::ToolDone { session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "ok".into(), error: None });
+        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "ok".into(), error: None });
         ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
         assert_eq!(s.transcript.len(), 3);
         let a = &s.transcript[1];
@@ -1476,7 +1506,7 @@ mod tests {
         ev(&mut s, E::ToolInputDelta { session_id: sid(), call_id: "old".into(), delta: "draft".into() });
         ev(&mut s, E::ToolCall { session_id: sid(), call_id: "old".into(), name: "bash".into(), input: serde_json::json!({"command": "ls"}) });
         ev(&mut s, E::ToolExec { session_id: sid(), call_id: "old".into(), name: "bash".into() });
-        ev(&mut s, E::ToolDone { session_id: sid(), call_id: "old".into(), name: "bash".into(), output: "failed output".into(), error: Some("failure".into()) });
+        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "old".into(), name: "bash".into(), output: "failed output".into(), error: Some("failure".into()) });
         text(&mut s, " continued");
         assert_eq!(s.transcript.len(), len);
         assert_eq!(s.transcript.last().unwrap().id, current_id);
@@ -1522,7 +1552,7 @@ mod tests {
         assert!(!s.transcript[0].is_streaming);
         assert_eq!(s.transcript[1].tool_calls.len(), 2);
         reasoning(&mut s, "after");
-        ev(&mut s, E::ToolDone { session_id: sid(), call_id: "one".into(), name: "bash".into(), output: "ok".into(), error: None });
+        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "one".into(), name: "bash".into(), output: "ok".into(), error: None });
         assert!(s.is_reasoning, "old tool completion is not a new phase");
         assert_eq!(s.transcript.len(), 3);
         assert_eq!(s.transcript[2].reasoning, "after");
@@ -1535,7 +1565,7 @@ mod tests {
             E::ToolInputDelta { session_id: sid(), call_id: "t".into(), delta: "input".into() },
             E::ToolCall { session_id: sid(), call_id: "t".into(), name: "bash".into(), input: serde_json::json!("input") },
             E::ToolExec { session_id: sid(), call_id: "t".into(), name: "bash".into() },
-            E::ToolDone { session_id: sid(), call_id: "t".into(), name: "bash".into(), output: "done".into(), error: None },
+            E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "t".into(), name: "bash".into(), output: "done".into(), error: None },
         ] {
             let mut s = SessionState::default();
             text(&mut s, "before");
@@ -1559,7 +1589,7 @@ mod tests {
         assert!(!s.is_reasoning);
         assert_eq!(s.transcript.len(), 3);
         assert!(s.transcript.iter().all(|e| !e.is_streaming));
-        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage {
+        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage { attachments: vec![], timestamp_ms: None,
             response_stats: None, role: "assistant".into(), content: "persisted answer".into(), tool: None
         }], images: vec![] });
         assert_eq!(s.transcript.len(), 1);
@@ -1576,7 +1606,7 @@ mod tests {
         ev(&mut s, E::ToolStart { session_id: sid(), call_id: "t1".into(), name: "bash".into() });
         ev(&mut s, E::ToolExec { session_id: sid(), call_id: "t1".into(), name: "bash".into() });
         ev(&mut s, E::TextDone { session_id: sid(), message_id: None });
-        ev(&mut s, E::ToolDone { session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "hi".into(), error: None });
+        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "hi".into(), error: None });
         ev(&mut s, E::TextDelta { session_id: sid(), text: "ok".into(), message_id: None });
         let tools: Vec<_> = s.transcript.iter().flat_map(|e| &e.tool_calls).collect();
         assert_eq!(tools.len(), 1);
@@ -1585,13 +1615,13 @@ mod tests {
     }
 
     fn hm(role: &str, content: &str) -> HistoryMessage {
-        HistoryMessage { response_stats: None, role: role.into(), content: content.into(), tool: None }
+        HistoryMessage { attachments: vec![], timestamp_ms: None, response_stats: None, role: role.into(), content: content.into(), tool: None }
     }
 
     fn attach_running(s: &mut SessionState) {
         let session: jcode_sdk::SessionInfo =
             serde_json::from_value(serde_json::json!({"session_id":"s","status":"processing"})).unwrap();
-        ev(s, E::Attached { session });
+        ev(s, E::Attached { session, pending_ask_ids: None });
     }
 
     /// Attaching to a running turn: live deltas can arrive before the history
@@ -1646,7 +1676,7 @@ mod tests {
         ev(&mut s, E::History { session_id: sid(), messages: vec![hm("user", "go")], images: vec![] });
         assert_eq!(s.transcript.len(), 2);
         assert_eq!(s.transcript[1].tool_calls.len(), 1);
-        ev(&mut s, E::ToolDone { session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "x".into(), error: None });
+        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "x".into(), error: None });
         assert_eq!(s.transcript.len(), 2);
         assert_eq!(s.transcript[1].tool_calls[0].status, ToolStatus::Succeeded);
     }
@@ -1690,11 +1720,11 @@ mod tests {
     #[test]
     fn history_tool_rows_rebuild_cards() {
         let mut s = SessionState::default();
-        let tool = |id: &str, out: &str| HistoryMessage {
+        let tool = |id: &str, out: &str| HistoryMessage { attachments: vec![], timestamp_ms: None,
             response_stats: None,
             role: "tool".into(),
             content: out.into(),
-            tool: Some(jcode_sdk::HistoryTool { id: id.into(), name: "bash".into(), input: serde_json::json!({"command":"ls"}) }),
+            tool: Some(jcode_sdk::HistoryTool { ask: None, codemode: None, duration_ms: None, id: id.into(), name: "bash".into(), input: serde_json::json!({"command":"ls"}) }),
         };
         ev(&mut s, E::History {
             session_id: sid(),
@@ -1721,7 +1751,7 @@ mod tests {
     fn history_keeps_unseen_optimistic_tail() {
         let mut s = SessionState::default();
         s.apply_intent(LocalIntent::UserSentMessage("new one".into()));
-        let old = HistoryMessage { response_stats: None, role: "user".into(), content: "old".into(), tool: None };
+        let old = HistoryMessage { attachments: vec![], timestamp_ms: None, response_stats: None, role: "user".into(), content: "old".into(), tool: None };
         ev(&mut s, E::History { session_id: sid(), messages: vec![old], images: vec![] });
         let texts: Vec<_> = s.transcript.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, ["old", "new one"]);
@@ -1737,6 +1767,7 @@ mod tests {
             &mut s,
             E::SoftInterruptInjected {
                 session_id: sid(),
+                content: None,
                 client_ids: vec!["q1".into()],
                 point: "x".into(),
                 tools_skipped: None,
@@ -1884,5 +1915,46 @@ mod tests {
         assert!(s.images.is_empty());
         assert_eq!(format!("{:?}", photo(5)), "SessionImage(image/jpeg, 3 bytes)");
         assert_eq!(photo(5).wire(), ("image/jpeg".into(), "/9gF".into()));
+    }
+
+    fn ask_event(request: &str, call: &str, kind: &str) -> E {
+        serde_json::from_value(serde_json::json!({
+            "ev": "ask_request",
+            "session_id": sid(),
+            "request_id": request,
+            "tool_call_id": call,
+            "kind": kind,
+            "questions": [{"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn asks_wait_for_the_user_and_end_with_their_call_or_turn() {
+        let mut s = SessionState::default();
+        ev(&mut s, E::MessageAccepted { session_id: sid() });
+        ev(&mut s, ask_event("ask-1", "c1", "question"));
+        ev(&mut s, ask_event("ask-1", "c1", "question"));
+        ev(&mut s, ask_event("ask-2", "c2", "mcp_approval"));
+        assert_eq!(s.pending_asks.len(), 2, "a replayed request must not duplicate its card");
+        assert!(!s.pending_asks[0].approval && s.pending_asks[1].approval);
+        s.apply_intent(LocalIntent::AskAnswered("ask-1".into()));
+        assert_eq!(s.pending_asks.len(), 1);
+        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "c2".into(), name: "mcp".into(), output: "ok".into(), error: None });
+        assert!(s.pending_asks.is_empty());
+        ev(&mut s, ask_event("ask-3", "c3", "question"));
+        ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
+        assert!(s.pending_asks.is_empty(), "a finished turn has nothing left to answer");
+    }
+
+    #[test]
+    fn attach_keeps_only_asks_the_daemon_still_accepts() {
+        let mut s = SessionState::default();
+        let session: jcode_sdk::SessionInfo = serde_json::from_value(serde_json::json!({"session_id": sid(), "status": "idle"})).unwrap();
+        ev(&mut s, E::Attached { session: session.clone(), pending_ask_ids: None });
+        ev(&mut s, ask_event("ask-1", "c1", "question"));
+        ev(&mut s, ask_event("ask-2", "c2", "question"));
+        ev(&mut s, E::Attached { session, pending_ask_ids: Some(vec!["ask-2".into()]) });
+        assert_eq!(s.pending_asks.iter().map(|a| a.request_id.as_str()).collect::<Vec<_>>(), ["ask-2"]);
     }
 }

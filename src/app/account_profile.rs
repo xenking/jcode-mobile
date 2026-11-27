@@ -67,7 +67,7 @@ impl MobileApp {
         if self.offline || self.account_profile_requested {
             return;
         }
-        let Some(account) = self.account.clone() else {
+        let Some(account) = self.cloud_account() else {
             return;
         };
         self.account_profile_requested = true;

@@ -56,7 +56,7 @@ fn actual_events_paint_reasoning_text_tools_and_resumed_reasoning_in_order(cx: &
     assert!(tool.top() >= rows[1].bottom());
     assert!(tool.bottom() <= rows[3].top());
     view.update(cx, |app, cx| {
-        event(app, ApiEvent::ToolDone { session_id: "stream-fixture".into(), call_id: "ordered".into(), name: "bash".into(), output: "done".into(), error: None });
+        event(app, ApiEvent::ToolDone { ask: None, codemode: None, session_id: "stream-fixture".into(), call_id: "ordered".into(), name: "bash".into(), output: "done".into(), error: None });
         cx.notify();
     });
     cx.update(|window, cx| { window.draw(cx).clear(cx); });

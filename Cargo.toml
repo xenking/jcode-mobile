@@ -25,7 +25,7 @@ crate-type = ["rlib", "cdylib"]
 [dependencies]
 gpui.workspace = true
 jcode-mobile-core.workspace = true
-jcode-voice = { path = "../jcode/crates/jcode-voice", default-features = false }
+jcode-voice = { git = "https://github.com/xenking/jcode", rev = "13fced43cd42e830772d1834b07c7043d885b089", default-features = false }
 tokio = { version = "1", features = ["rt", "sync", "time", "net"] }
 url = "2"
 anyhow = "1"

@@ -84,7 +84,11 @@ mod tests {
             api_method: method.into(),
             available: true,
             detail: String::new(),
+            speed_options: vec![],
+            reasoning_efforts: None,
             usage: None,
+            account: None,
+            icon: None,
         }
     }
 

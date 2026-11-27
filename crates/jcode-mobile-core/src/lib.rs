@@ -14,6 +14,7 @@ pub mod prefs;
 pub mod connection;
 pub mod crash;
 pub mod diagnostics;
+pub mod direct;
 pub mod credentials;
 pub mod gateway;
 pub mod git_info;

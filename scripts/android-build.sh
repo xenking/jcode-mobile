@@ -5,6 +5,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 NDK="${ANDROID_NDK_HOME:-$SDK/ndk/27.2.12479018}"
+# NDK host toolchain: linux-x86_64 on Linux, darwin-x86_64 on macOS (Rosetta on Apple silicon).
+HOST_TAG="${NDK_HOST_TAG:-$([[ "$(uname -s)" == Darwin ]] && echo darwin-x86_64 || echo linux-x86_64)}"
 TOOLS="$SDK/build-tools/${ANDROID_BUILD_TOOLS:-35.0.0}"
 API="${ANDROID_API:-36}"
 TARGET_API="${ANDROID_TARGET_API:-$API}"
@@ -28,7 +30,7 @@ for tool in aapt2 d8 zipalign apksigner; do
     [[ -x "$TOOLS/$tool" ]] || { echo "Missing $TOOLS/$tool. See docs/ANDROID.md" >&2; exit 1; }
 done
 [[ -f "$PLATFORM" ]] || { echo "Missing Android platform: $PLATFORM" >&2; exit 1; }
-[[ -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ]] || { echo "Missing Linux Android NDK: $NDK" >&2; exit 1; }
+[[ -d "$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin" ]] || { echo "Missing Android NDK host toolchain ($HOST_TAG): $NDK" >&2; exit 1; }
 mkdir -p "$OUT" "$(dirname "$APK_OUTPUT")"
 # Each packaging run gets an empty staging directory, never stale classes/ABIs.
 STAGE="$(mktemp -d "$OUT/stage.XXXXXX")"
@@ -42,9 +44,9 @@ for abi in $ABIS; do
     esac
     target_env="${target^^}"
     target_env="${target_env//-/_}"
-    export "CARGO_TARGET_${target_env}_LINKER=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/$clang"
-    export "CC_${target//-/_}=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/$clang"
-    export "AR_${target//-/_}=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+    export "CARGO_TARGET_${target_env}_LINKER=$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/$clang"
+    export "CC_${target//-/_}=$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/$clang"
+    export "AR_${target//-/_}=$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-ar"
     export "CARGO_TARGET_${target_env}_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-Wl,-z,max-page-size=16384"
     args=()
     [[ "$PROFILE" == release ]] && args+=(--release)
@@ -55,15 +57,15 @@ for abi in $ABIS; do
     JUSTRUST_LINKER=off CARGO_TARGET_DIR="$ROOT/target" justrust build --locked --local="Android cross-compilation requires the locally installed NDK" -p jcode-mobile --lib --target "$target" "${args[@]}"
     mkdir -p "$STAGE/apk/lib/$abi"
     cp "$ROOT/target/$target/$PROFILE/libjcode_mobile.so" "$STAGE/apk/lib/$abi/"
-    "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$STAGE/apk/lib/$abi/libjcode_mobile.so"
+    "$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-strip" --strip-unneeded "$STAGE/apk/lib/$abi/libjcode_mobile.so"
     # The shared app must export NativeActivity glue, never the removed JNI UI adapter.
-    "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" --dyn-syms --wide "$STAGE/apk/lib/$abi/libjcode_mobile.so" > "$STAGE/symbols-$abi.txt"
+    "$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf" --dyn-syms --wide "$STAGE/apk/lib/$abi/libjcode_mobile.so" > "$STAGE/symbols-$abi.txt"
     grep -Eq 'GLOBAL.*DEFAULT.*ANativeActivity_onCreate$' "$STAGE/symbols-$abi.txt" || {
         echo "Missing ANativeActivity_onCreate in shared GPUI app for $abi" >&2; exit 1;
     }
     while read -r alignment; do
         (( alignment >= 16384 )) || { echo "Native library for $abi is not 16 KiB aligned. Check RUSTFLAGS overrides." >&2; exit 1; }
-    done < <("$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" --program-headers "$STAGE/apk/lib/$abi/libjcode_mobile.so" | awk '$1 == "LOAD" { print $NF }')
+    done < <("$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf" --program-headers "$STAGE/apk/lib/$abi/libjcode_mobile.so" | awk '$1 == "LOAD" { print $NF }')
 done
 # Compile only platform service helpers. All UI is rendered by shared GPUI.
 resource_args=()

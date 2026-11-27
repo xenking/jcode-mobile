@@ -11,7 +11,7 @@ use gpui::{
 };
 use jcode_mobile_core::{
     Account, AccountStore, Config, Connection, ConnectionOutput, ConnectionPhase, LocalIntent,
-    Prefs, PrefsStore, Request, Role, SessionState, ToolStatus, TranscriptEntry, cloud,
+    Prefs, PrefsStore, Request, Role, SessionState, ToolStatus, TranscriptEntry, cloud, direct,
 };
 
 use crate::text_input::{InputDraft, TextInput, TextInputEvent};
@@ -20,6 +20,7 @@ use crate::haptics::{self, Haptic};
 #[path = "push_glue.rs"]
 mod push_glue;
 mod deep_link_glue;
+mod ask_card;
 mod attachments;
 mod a11y;
 #[cfg(any(test, all(target_os = "android", debug_assertions)))]
@@ -130,6 +131,13 @@ pub struct MobileApp {
     // Sign-in form: email, then the 6-digit code.
     email: Entity<TextInput>,
     code: Entity<TextInput>,
+    /// "Connect to your own computer" form: gateway address and pairing invite.
+    direct_form: bool,
+    direct_origin: Entity<TextInput>,
+    direct_code: Entity<TextInput>,
+    /// Answer being composed for the first pending ask card, and its free-text field.
+    ask_draft: ask_card::AskDraft,
+    ask_other: Entity<TextInput>,
     login_token: Option<String>,
     /// Move focus to the code field on the next frame (after the code is mailed).
     focus_code: bool,
@@ -279,6 +287,33 @@ impl MobileApp {
             };
             t
         });
+        let direct_origin = cx.new(|cx| {
+            let mut t = TextInput::new("my-mac.tailnet-name.ts.net:8443", cx);
+            t.config = TextInputConfiguration { input_action: TextInputAction::Next, ..Default::default() };
+            t
+        });
+        let direct_code = cx.new(|cx| {
+            // The invite is 32 hex characters: a numeric keypad could not type it.
+            let mut t = TextInput::new("Pairing code", cx);
+            t.config = TextInputConfiguration { input_action: TextInputAction::Go, ..Default::default() };
+            t
+        });
+        let ask_other = cx.new(|cx| {
+            let mut t = TextInput::new("Other answer…", cx);
+            t.config = TextInputConfiguration {
+                autocorrect: true,
+                autocapitalize: Autocapitalize::Sentences,
+                suggestions: true,
+                input_action: TextInputAction::Send,
+                purpose: TextInputPurpose::Text,
+            };
+            t
+        });
+        cx.subscribe(&ask_other, |this, _, ev, cx| match ev {
+            TextInputEvent::Submit => this.ask_advance(false, cx),
+            TextInputEvent::Changed => cx.notify(),
+        })
+        .detach();
         let composer = cx.new(|cx| {
             let mut t = TextInput::new("Message…", cx);
             t.bare = true;
@@ -295,6 +330,13 @@ impl MobileApp {
         for input in [&email, &code] {
             cx.subscribe(input, |this, _, ev, cx| match ev {
                 TextInputEvent::Submit => this.sign_in_step(cx),
+                TextInputEvent::Changed => cx.notify(),
+            })
+            .detach();
+        }
+        for input in [&direct_origin, &direct_code] {
+            cx.subscribe(input, |this, _, ev, cx| match ev {
+                TextInputEvent::Submit => this.direct_pair(cx),
                 TextInputEvent::Changed => cx.notify(),
             })
             .detach();
@@ -383,6 +425,11 @@ impl MobileApp {
             session: SessionState::default(),
             email,
             code,
+            direct_form: false,
+            direct_origin,
+            direct_code,
+            ask_draft: Default::default(),
+            ask_other,
             login_token: None,
             focus_code: false,
             signing_in: false,
@@ -621,6 +668,47 @@ impl MobileApp {
         .detach();
     }
 
+    /// Pair with the owner's own daemon over its HTTPS gateway origin (Tailscale
+    /// Serve). The invite is single-use and cleared as soon as it is sent.
+    fn direct_pair(&mut self, cx: &mut Context<Self>) {
+        if self.offline || self.signing_in { return; }
+        let origin = self.direct_origin.read(cx).text().trim().to_string();
+        let code = self.direct_code.read(cx).text().trim().to_string();
+        if origin.is_empty() || code.is_empty() { return; }
+        haptics::play(Haptic::Light);
+        let generation = self.begin_auth();
+        cx.notify();
+        let device = format!("Jcode Mobile ({})", std::env::consts::OS);
+        let task = cx.background_spawn(async move { direct::pair(&origin, &code, &device) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| this.complete_direct_pair(generation, result, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn complete_direct_pair(&mut self, generation: u64, result: Result<Account, String>, cx: &mut Context<Self>) {
+        if generation != self.auth_generation || !self.signing_in { return; }
+        self.signing_in = false;
+        self.direct_code.update(cx, |input, cx| input.set_text("", cx));
+        match result {
+            Ok(account) => {
+                if !self.offline {
+                    if let Err(error) = self.store.save(&account) {
+                        self.sign_in_error = Some(format!("Could not save pairing: {error}"));
+                    }
+                }
+                self.direct_form = false;
+                self.adopt_account(account, cx);
+            }
+            Err(error) => {
+                haptics::play(Haptic::Error);
+                self.sign_in_error = Some(format!("{error}. Check the address and use a fresh code from `jcode pair --harness` (one use, 5 minutes)."));
+            }
+        }
+        cx.notify();
+    }
+
     fn browser_request_current(&self, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
         !cancel.load(std::sync::atomic::Ordering::Relaxed)
             && self.browser_login.as_ref().is_some_and(|active| std::sync::Arc::ptr_eq(active, cancel))
@@ -699,6 +787,12 @@ impl MobileApp {
             .ok();
         })
         .detach();
+    }
+
+    /// The Jcode Cloud account, when connected through one. A direct pairing to
+    /// your own computer has none, so cloud-only features stay off for it.
+    pub(super) fn cloud_account(&self) -> Option<Account> {
+        self.account.clone().filter(|a| !direct::is_direct(a))
     }
 
     fn connect(&mut self, account: Account, cx: &mut Context<Self>) {
@@ -1359,7 +1453,7 @@ impl MobileApp {
             )),
             (false, false) => None,
         };
-        let apple = (!code_step && !cfg!(target_os = "android")).then(|| self.render_apple_button(cx));
+        let apple = (!code_step && !self.direct_form && !cfg!(target_os = "android")).then(|| self.render_apple_button(cx));
         // Fixed layout: branding fills whatever space is left above, the form
         // is pinned to the bottom. The screen's bottom padding grows with the
         // keyboard, so the form rides up above it and nothing else moves.
@@ -1385,7 +1479,7 @@ impl MobileApp {
                     .justify_center()
                     .gap(px(18.))
                     .child(crate::donut::spinning_donut(140., t.text_strong, self.started))
-                    .child(label("Sign in to Jcode Cloud", t.text_strong, 22.).w_full().min_w_0().whitespace_normal().text_center().line_height(crate::system::fs(30.))),
+                    .child(label(if self.direct_form { "Connect to your computer" } else { "Sign in to Jcode Cloud" }, t.text_strong, 22.).w_full().min_w_0().whitespace_normal().text_center().line_height(crate::system::fs(30.))),
             )
             .child(
                 div()
@@ -1406,7 +1500,7 @@ impl MobileApp {
                     .children(apple)
                     // Apple is offered alongside Google on iOS and in the
                     // phone preview. Both use the same Jcode account backend.
-                    .when(!code_step, |d| {
+                    .when(!code_step && !self.direct_form, |d| {
                         let waiting = self.browser_login.is_some();
                         d.child(
                             div()
@@ -1443,8 +1537,8 @@ impl MobileApp {
                                 .child(div().flex_1().h(px(1.)).bg(t.border)),
                         )
                     })
-                    .child(div().id(if code_step { "code-input" } else { "email-input" }).debug_selector(move || if code_step { "code-input".into() } else { "email-input".into() }).w_full().child(if code_step { self.code.clone() } else { self.email.clone() }))
-                    .child(
+                    .when(!self.direct_form, |d| d.child(div().id(if code_step { "code-input" } else { "email-input" }).debug_selector(move || if code_step { "code-input".into() } else { "email-input".into() }).w_full().child(if code_step { self.code.clone() } else { self.email.clone() })))
+                    .when(!self.direct_form, |d| d.child(
                         outline_button(
                             "submit-sign-in",
                             if self.signing_in {
@@ -1460,8 +1554,28 @@ impl MobileApp {
                         .a11y_text_button()
                         .flex_none()
                         .on_click(cx.listener(|this, _, _, cx| this.sign_in_step(cx))),
-                    )
-                    .when_some(status, |d, s| {
+                    ))
+                    .when(self.direct_form, |d| {
+                        d.child(div().id("direct-origin-input").debug_selector(|| "direct-origin-input".into()).w_full().child(self.direct_origin.clone()))
+                            .child(div().id("direct-code-input").debug_selector(|| "direct-code-input".into()).w_full().child(self.direct_code.clone()))
+                            .child(
+                                outline_button(
+                                    "submit-direct-pair",
+                                    if self.signing_in { "Pairing…" } else { "Pair this phone" },
+                                    !self.signing_in,
+                                    t,
+                                )
+                                .a11y_text_button()
+                                .flex_none()
+                                .on_click(cx.listener(|this, _, _, cx| this.direct_pair(cx))),
+                            )
+                            .child(label(
+                                "Run `jcode pair --harness` on your computer, then enter its Tailscale HTTPS address and the code.",
+                                t.text_secondary,
+                                13.,
+                            ).w_full().min_w_0().whitespace_normal().text_center())
+                    })
+                    .when_some(status.filter(|_| !self.direct_form), |d, s| {
                         let row = if self.signing_in {
                             orb_row(&self.status_orb, s, t.text_secondary)
                         } else {
@@ -1485,6 +1599,28 @@ impl MobileApp {
                                     this.code.update(cx, |input, cx| input.set_text("", cx));
                                     this.sign_in_error = None;
                                     window.focus(&this.email.focus_handle(cx), cx);
+                                    cx.notify()
+                                })),
+                        )
+                    })
+                    .when(!code_step && !self.signing_in && !self.browser_login.is_some(), |d| {
+                        let direct = self.direct_form;
+                        d.child(
+                            div()
+                                .id("toggle-direct")
+                                .debug_selector(|| "toggle-direct".into())
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .cursor_pointer()
+                                .child(label(
+                                    if direct { "Sign in to Jcode Cloud instead" } else { "Connect to your own computer (Tailscale)" },
+                                    t.text_muted,
+                                    12.,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.direct_form = !this.direct_form;
+                                    this.sign_in_error = None;
                                     cx.notify()
                                 })),
                         )
@@ -2044,6 +2180,7 @@ impl MobileApp {
             })
             .when(!empty, |d| d.children(self.pinned_todos(t, cx)))
             .child(body)
+            .children(self.render_ask_card(t, cx))
             .child(self.render_composer(t, window, cx))
             .into_any_element();
         self.feel_voice_surface(content, t, cx)
@@ -2762,7 +2899,10 @@ impl MobileApp {
     fn render_settings(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.session;
         let info = [
-            ("Account", self.account.as_ref().and_then(|a| a.email.clone())),
+            (
+                if self.account.as_ref().is_some_and(direct::is_direct) { "Computer" } else { "Account" },
+                self.account.as_ref().and_then(|a| a.email.clone()),
+            ),
             ("Machine", Some(self.settings_machine_label())),
             ("Version", s.server_version.clone()),
             ("Model", s.model_name.clone()),
@@ -2844,14 +2984,14 @@ impl MobileApp {
                         .when(self.is_local_chat(), |d| d.child(label(
                             "To clear this conversation, use Jcode on your computer.", t.text_muted, 11.,
                         )))
-                        .child(machine)
+                        .when(self.cloud_account().is_some(), |d| d.child(machine))
                         .children(apple_link)
                         .child(
                             outline_button("sign-out", "Sign out", true, t)
                                 .text_color(t.error)
                                 .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
                         )
-                        .child(
+                        .when(self.cloud_account().is_some(), |d| d.child(
                             outline_button(
                                 "delete-account",
                                 match self.delete_step {
@@ -2864,7 +3004,7 @@ impl MobileApp {
                             )
                             .text_color(t.error)
                             .on_click(cx.listener(|this, _, _, cx| this.delete_account_tap(cx))),
-                        )
+                        ))
                         .when(self.delete_step == 1, |d| {
                             d.child(label(
                                 "Cancels your subscription and erases your jcode.sh account. This cannot be undone.",

@@ -658,6 +658,7 @@ impl CloudSsh {
                         client_name: format!("{}/{}", crate::cloud::CLIENT_NAME, env!("CARGO_PKG_VERSION")),
                         ensure_runtime: false,
                         supports_user_response: false,
+                        supports_applets: false,
                         request_timeout: Some(REQUEST_TIMEOUT),
                     },
                 );

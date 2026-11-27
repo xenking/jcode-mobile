@@ -136,7 +136,7 @@ impl MobileApp {
     }
 
     pub(super) fn ensure_computer_stats(&mut self, cx: &mut Context<Self>) {
-        if self.offline || self.account.is_none() || self.cloud_machine.auto_requested {
+        if self.offline || self.cloud_account().is_none() || self.cloud_machine.auto_requested {
             return;
         }
         self.cloud_machine.auto_requested = true;
@@ -151,7 +151,7 @@ impl MobileApp {
         if self.offline || self.cloud_machine.loading {
             return;
         }
-        let Some(account) = self.account.clone() else {
+        let Some(account) = self.cloud_account() else {
             return;
         };
         if interactive {
@@ -186,7 +186,7 @@ impl MobileApp {
 
     /// A quiet snapshot, not a live utilization monitor. Never show local-device stats.
     pub(super) fn render_computer_stats(&self, t: &Theme) -> Option<AnyElement> {
-        self.account.as_ref()?;
+        self.cloud_account()?;
         let state = &self.cloud_machine;
         let resources = state.snapshot.as_ref().and_then(|s| s.resources.as_ref());
         let mut card = div()
