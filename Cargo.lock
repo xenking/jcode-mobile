@@ -1770,7 +1770,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.3",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2050,7 +2050,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2617,7 +2617,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.62.2",
+ "windows 0.57.0",
 ]
 
 [[package]]
@@ -3320,7 +3320,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.57.0",
 ]
 
 [[package]]
@@ -3597,7 +3597,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "jcode-applet-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "serde",
  "serde_json",
@@ -3606,7 +3606,7 @@ dependencies = [
 [[package]]
 name = "jcode-background-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "serde",
 ]
@@ -3614,7 +3614,7 @@ dependencies = [
 [[package]]
 name = "jcode-build-support"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3631,7 +3631,7 @@ dependencies = [
 [[package]]
 name = "jcode-core"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "chrono",
  "libc",
@@ -3644,7 +3644,7 @@ dependencies = [
 [[package]]
 name = "jcode-harness-api"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "jcode-applet-types",
  "jcode-background-types",
@@ -3662,7 +3662,7 @@ dependencies = [
 [[package]]
 name = "jcode-logging"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "chrono",
  "jcode-core",
@@ -3674,7 +3674,7 @@ dependencies = [
 [[package]]
 name = "jcode-message-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "chrono",
  "serde",
@@ -3732,7 +3732,7 @@ dependencies = [
 [[package]]
 name = "jcode-provider-env"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "anyhow",
  "jcode-core",
@@ -3744,7 +3744,7 @@ dependencies = [
 [[package]]
 name = "jcode-provider-metadata"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "url",
 ]
@@ -3752,7 +3752,7 @@ dependencies = [
 [[package]]
 name = "jcode-routing-policy"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "serde",
 ]
@@ -3760,9 +3760,10 @@ dependencies = [
 [[package]]
 name = "jcode-sdk"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures",
  "jcode-applet-types",
  "jcode-build-support",
@@ -3791,7 +3792,7 @@ dependencies = [
 [[package]]
 name = "jcode-selfdev-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3802,7 +3803,7 @@ dependencies = [
 [[package]]
 name = "jcode-session-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "chrono",
  "jcode-message-types",
@@ -3816,7 +3817,7 @@ dependencies = [
 [[package]]
 name = "jcode-side-panel-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "serde",
 ]
@@ -3824,7 +3825,7 @@ dependencies = [
 [[package]]
 name = "jcode-storage"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -3838,7 +3839,7 @@ dependencies = [
 [[package]]
 name = "jcode-task-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "chrono",
  "jcode-message-types",
@@ -3849,7 +3850,7 @@ dependencies = [
 [[package]]
 name = "jcode-todo-policy"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "chrono",
  "jcode-logging",
@@ -3862,7 +3863,7 @@ dependencies = [
 [[package]]
 name = "jcode-transport"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "hex",
  "sha2 0.10.9",
@@ -3873,7 +3874,7 @@ dependencies = [
 [[package]]
 name = "jcode-usage-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "serde",
 ]
@@ -3881,7 +3882,7 @@ dependencies = [
 [[package]]
 name = "jcode-voice"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fced43cd42e830772d1834b07c7043d885b089#13fced43cd42e830772d1834b07c7043d885b089"
+source = "git+https://github.com/xenking/jcode?rev=be5c7bf87bf21519eac3565b091d597e64a56a14#be5c7bf87bf21519eac3565b091d597e64a56a14"
 dependencies = [
  "base64 0.22.1",
  "futures",
@@ -4619,7 +4620,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5825,7 +5826,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6426,7 +6427,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7436,7 +7437,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8675,7 +8676,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9217,7 +9218,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

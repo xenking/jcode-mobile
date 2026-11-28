@@ -385,6 +385,8 @@ pub struct SessionState {
     /// Session directory on the cloud VM.
     pub working_dir: Option<String>,
     pub server_version: Option<String>,
+    /// Capability strings the server advertised in `hello_ok` (for example `transcribe_v1`).
+    pub capabilities: Vec<String>,
     pub token_input: u64,
     pub token_output: u64,
     pub status_detail: Option<String>,
@@ -427,6 +429,7 @@ impl Default for SessionState {
             auth_method: None,
             account_label: None,
             server_version: None,
+            capabilities: vec![],
             token_input: 0,
             token_output: 0,
             status_detail: None,
@@ -604,7 +607,10 @@ impl SessionState {
     fn apply_event(&mut self, event: ApiEvent) {
         use ApiEvent::*;
         match event {
-            HelloOk { server, .. } => self.server_version = Some(server),
+            HelloOk { server, capabilities, .. } => {
+                self.server_version = Some(server);
+                self.capabilities = capabilities;
+            }
             TodoState { session_id, state } => {
                 if self.session_id.as_deref().is_none_or(|s| s == session_id) {
                     self.todo_state = Some(state);

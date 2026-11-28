@@ -23,6 +23,9 @@ pub struct Recording {
 impl Recording {
     /// Called on a background executor, never the UI thread.
     pub fn start(account: Account) -> Result<Self, String> {
+        if jcode_mobile_core::direct::is_direct(&account) {
+            return Self::start_direct(account);
+        }
         let relay = relay_url(&account.api_base)?;
         if account.api_key.is_empty() {
             return Err("Sign in to use voice transcription.".into());
@@ -87,6 +90,63 @@ impl Recording {
             cancel,
             worker: Some(worker),
         })
+    }
+
+    /// A voice message for a directly paired computer: record the whole clip, then send
+    /// it to that daemon's `TranscribeAudio` request, which runs the transcription
+    /// backend configured on the computer with its own keys. No cloud, no partial text.
+    fn start_direct(account: Account) -> Result<Self, String> {
+        let origin = jcode_mobile_core::direct::origin(&account).unwrap_or_default().to_string();
+        let token = account.api_key;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(400);
+        let commit_guard = tx.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mutex::new(Events::default()));
+        let (thread_cancel, final_events) = (cancel.clone(), events.clone());
+        let worker = std::thread::Builder::new()
+            .name("mobile-voice-direct".into())
+            .spawn(move || {
+                let result = (|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|_| "Unable to start voice networking.".to_string())?;
+                    let mut pcm: Vec<i16> = Vec::new();
+                    // The sender closes when the user stops: that is the end of the clip.
+                    runtime.block_on(async {
+                        while let Some(frame) = rx.recv().await {
+                            if thread_cancel.load(Ordering::Acquire) {
+                                return Err("Voice message cancelled.".to_string());
+                            }
+                            if pcm.len() + frame.len() > MAX_DIRECT_SAMPLES {
+                                return Err("That voice message is too long. Keep it under five minutes.".to_string());
+                            }
+                            pcm.extend_from_slice(&frame);
+                        }
+                        Ok(())
+                    })?;
+                    if thread_cancel.load(Ordering::Acquire) {
+                        return Err("Voice message cancelled.".to_string());
+                    }
+                    if pcm.len() < MIN_DIRECT_SAMPLES {
+                        return Err("That was too short to transcribe. Hold the microphone a little longer.".to_string());
+                    }
+                    transcribe_on_computer(&origin, &token, wav_16k_mono(&pcm))
+                })();
+                if let Ok(mut events) = final_events.lock() {
+                    events.finished = Some(result.clone());
+                }
+                result
+            })
+            .map_err(|_| "Unable to start voice networking.".to_string())?;
+        let capture = match crate::voice_capture::Recording::start_stream(tx) {
+            Ok(capture) => capture,
+            Err(error) => {
+                cancel.store(true, Ordering::Release);
+                return Err(error);
+            }
+        };
+        Ok(Self { capture: Some(capture), commit_guard: Some(commit_guard), events, cancel, worker: Some(worker) })
     }
 
     pub fn levels(&self) -> Vec<f32> {
@@ -162,6 +222,68 @@ pub struct OpenOnDrop(pub MicGate);
 impl Drop for OpenOnDrop {
     fn drop(&mut self) {
         self.0.open();
+    }
+}
+
+/// Five minutes of 16 kHz mono, the app's recording cap.
+const MAX_DIRECT_SAMPLES: usize = 16_000 * 60 * 5;
+/// A quarter second: shorter clips are taps, not speech.
+const MIN_DIRECT_SAMPLES: usize = 4_000;
+
+fn wav_16k_mono(pcm: &[i16]) -> Vec<u8> {
+    let data = (pcm.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + pcm.len() * 2);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&32_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data.to_le_bytes());
+    for sample in pcm {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+/// Send one clip to the paired daemon and map every failure to a sentence a person can act on.
+fn transcribe_on_computer(origin: &str, token: &str, wav: Vec<u8>) -> Result<String, String> {
+    use jcode_mobile_core::jcode_sdk::{ConnectOptions, JcodeClient};
+    let options = ConnectOptions {
+        client_name: format!("{}/{}", jcode_mobile_core::cloud::CLIENT_NAME, env!("CARGO_PKG_VERSION")),
+        ensure_runtime: false,
+        ..Default::default()
+    };
+    let client = JcodeClient::connect_paired_harness(origin, token, options).map_err(|e| e.message)?;
+    let text = client.transcribe_audio(wav, None).map_err(direct_voice_error)?;
+    if text.trim().is_empty() {
+        return Err("No speech was recognised. Try again a little closer to the microphone.".into());
+    }
+    Ok(text)
+}
+
+fn direct_voice_error(error: jcode_mobile_core::jcode_sdk::Error) -> String {
+    use jcode_mobile_core::jcode_sdk::{ErrorKind, api::ErrorCode};
+    match error.kind {
+        ErrorKind::UnsupportedCapability => {
+            "Voice input needs a newer jcode on your computer. Update it and reconnect.".into()
+        }
+        ErrorKind::Harness(ErrorCode::TranscriptionNotConfigured) => {
+            "No voice transcription is set up on your computer. Configure dictation in jcode there (a key for the selected backend), then try again.".into()
+        }
+        ErrorKind::Harness(ErrorCode::TranscriptionUnavailable) => {
+            "Your computer could not get a transcript from its voice service. Check that it is online and the key is valid.".into()
+        }
+        ErrorKind::Harness(ErrorCode::TranscriptionTimeout) => {
+            "Your computer's voice service took too long to answer. Try a shorter message.".into()
+        }
+        ErrorKind::Harness(ErrorCode::AudioTooLarge) => "That voice message is too long. Keep it under five minutes.".into(),
+        _ => error.message,
     }
 }
 
@@ -266,6 +388,19 @@ mod tests {
         ] {
             assert!(relay_url(base).is_err(), "accepted {base}");
         }
+    }
+
+    #[test]
+    fn direct_clip_is_a_16k_mono_pcm16_wav() {
+        let wav = wav_16k_mono(&[1, -2, 3]);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 6);
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize, wav.len() - 8);
+        assert_eq!(wav.len(), 44 + 6);
+        assert_eq!(i16::from_le_bytes(wav[46..48].try_into().unwrap()), -2);
     }
 
     fn fake() -> (Recording, tokio::sync::mpsc::Receiver<Vec<i16>>) {

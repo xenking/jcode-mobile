@@ -65,7 +65,7 @@ impl VoiceState {
                     .into(),
             )
         } else if self.recording.is_some() {
-            Some("Recording. Tap stop to transcribe, or cancel to discard.".into())
+            Some("Recording. Tap ✓ to transcribe, or × to discard.".into())
         } else if self.busy {
             Some(
                 if self.auto_send {
@@ -567,10 +567,20 @@ impl MobileApp {
             cx.notify();
             return;
         };
+        if jcode_mobile_core::direct::is_direct(&account)
+            && !self.session.capabilities.iter().any(|c| c == "transcribe_v1")
+        {
+            // Voice goes through your computer's jcode with its own keys; an older daemon cannot do that.
+            self.voice.error = Some("Voice input needs a newer jcode on your computer. Update it and reconnect.".into());
+            cx.notify();
+            return;
+        }
         self.voice.error = None;
         self.voice.busy = true;
         self.voice.starting = true;
         self.voice.stop_requested = false;
+        // A transcript from your own computer lands in the composer for review, never auto-sent.
+        let auto_send = auto_send && !jcode_mobile_core::direct::is_direct(&account);
         self.voice.auto_send = auto_send;
         self.voice.locked = false;
         self.voice.began = Some(std::time::Instant::now());
@@ -623,6 +633,26 @@ mod live_tests;
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn direct_pairing_without_the_capability_explains_instead_of_recording(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (view, cx) = cx.add_window_view(super::super::lifecycle_coverage::fixture_app);
+        view.update(cx, |app, cx| {
+            app.account = Some(Account {
+                api_key: "token".into(),
+                api_base: "direct+https://mac.example.ts.net:8443".into(),
+                email: None,
+                name: None,
+                given_name: None,
+            });
+            app.begin_voice(false, cx);
+            assert!(!app.voice.busy && !app.voice.starting && app.voice.recording.is_none());
+            let message = app.voice.error.clone().unwrap_or_default();
+            assert!(message.contains("newer jcode"), "{message}");
+            assert!(!message.to_lowercase().contains("cloud"), "{message}");
+        });
+    }
 
     #[gpui::test]
     fn mocked_startup_failure_release_lock_and_retry_states(cx: &mut TestAppContext) {

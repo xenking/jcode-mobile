@@ -64,9 +64,9 @@ are Let's Encrypt, which they cover.
 | This address does not serve a Harness gateway | Wrong port. Stops. |
 | The gateway rejected the Harness connection | Usually the connection limit (`max_harness_connections`). Retries. |
 
-## Compatibility with the fork's daemon (jcode `13fced43c`, Harness API 1.25)
+## Compatibility with the fork's daemon (jcode `be5c7bf87`, Harness API 1.26)
 
-Upstream app pin: jcode `4caa8b4` (API 1.11). Now pinned to `xenking/jcode` `13fced43c`.
+Upstream app pin: jcode `4caa8b4` (API 1.11). Now pinned to `xenking/jcode` `be5c7bf87`.
 
 | Feature | App expectation | Fork reality | Status |
 | --- | --- | --- | --- |
@@ -82,6 +82,7 @@ Upstream app pin: jcode `4caa8b4` (API 1.11). Now pinned to `xenking/jcode` `13f
 | MCP approvals | Not handled | Same `AskRequest`, kind `mcp_approval`, options "Allow once / Deny / Always allow this tool / ...". The daemon refuses after 30 s without a client | Card handles it (one tap); not run against a real MCP server |
 | Model picker / catalog | Routes from `RuntimeInfo`, `route_spec` for `SetModel` | Catalog pushed after attach (50 models, 67 routes in the test); new route fields (`account`, `icon`, `speed_options`, `reasoning_efforts`, `usage`) | Works for the tested route; new fields unused; other providers' route specs not run live |
 | Usage and limits | Not shown | `UsageLimit`, `RequestUsage`, speed and routing events | Missing in app |
+| Voice | Cloud Nari relay (needs a Jcode account) | `TranscribeAudio` request (capability `transcribe_v1`, API 1.26): audio goes to the daemon, which transcribes with its own `[dictation]` backend and keys | Works with a daemon that advertises the capability; older daemon: plain "needs a newer jcode" message. Tap-to-record mic button added (the pull gesture has no rubber band on Android) |
 | Notifications / push | APNs through Jcode Cloud (iOS) | No cloud in a direct pairing | Not available directly; Android turn notifications are local |
 | Cloud-only panels | Account API | n/a | Off for direct pairing |
 | Connection limit | n/a | One WebSocket per tab, default 16, 503 beyond | Message shown after retries |
@@ -91,3 +92,12 @@ Exercised against a private daemon built from `13fced43c`, with the app's own `C
 `SessionState` (`crates/jcode-mobile-core/examples/direct_probe.rs`), over loopback and over HTTPS to
 this Mac's MagicDNS name, and in the app on an Android 36 emulator. Not exercised: a physical phone,
 a real model provider, a real MCP server.
+
+## Voice
+
+The mic button in the composer records a voice message, sends it over the Harness connection to your
+computer's jcode (`transcribe_audio`), and puts the transcript in the composer for you to review. It is
+never sent automatically. The computer needs a jcode that advertises `transcribe_v1` and a transcription
+backend in `[dictation]` of its `config.toml` (a key for the selected backend, or `backend = "subscription"`
+with a signed-in Jcode account). Keys never leave the computer. Android asks for the microphone permission
+the first time. An older daemon, or a missing backend key, produces a plain message saying so.

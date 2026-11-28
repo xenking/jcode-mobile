@@ -33,6 +33,7 @@ pub enum Icon {
     Spinner,
     Refresh,
     Branch,
+    Mic,
 }
 
 impl Icon {
@@ -66,6 +67,7 @@ impl Icon {
             Icon::Spinner => "icons/spinner.svg",
             Icon::Refresh => "icons/refresh.svg",
             Icon::Branch => "icons/git-branch.svg",
+            Icon::Mic => "icons/mic.svg",
         }
     }
 }
@@ -111,6 +113,7 @@ pub fn for_glyph(glyph: &str) -> Option<Icon> {
         "⌫" => Icon::Backspace,
         "⇧" | "⬆" => Icon::Shift,
         "⑂" => Icon::Branch,
+        "🎤" => Icon::Mic,
         _ => return None,
     })
 }
@@ -145,7 +148,7 @@ mod tests {
             Icon::Check, Icon::Close, Icon::Dot, Icon::Ring, Icon::ChevronUp, Icon::ChevronDown, Icon::ChevronRight,
             Icon::ChevronLeft, Icon::ArrowUp, Icon::ArrowDown, Icon::Search, Icon::Menu, Icon::Settings, Icon::Stop,
             Icon::Checkbox, Icon::CheckboxChecked, Icon::Mail, Icon::Warning, Icon::Info, Icon::Hand, Icon::Minus,
-            Icon::Plus, Icon::Swap, Icon::Backspace, Icon::Shift, Icon::Spinner, Icon::Refresh, Icon::Branch,
+            Icon::Plus, Icon::Swap, Icon::Backspace, Icon::Shift, Icon::Spinner, Icon::Refresh, Icon::Branch, Icon::Mic,
         ] {
             let bytes = crate::Assets.load(which.path()).unwrap();
             assert!(bytes.is_some_and(|b| b.starts_with(b"<svg")), "{:?}", which);

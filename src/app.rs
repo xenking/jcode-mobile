@@ -1474,7 +1474,8 @@ impl MobileApp {
                     .items_center()
                     .justify_center()
                     .gap(px(18.))
-                    .child(crate::donut::spinning_donut(if self.kb_lift > 1. || self.sign_in_error.is_some() { 72. } else { 140. }, t.text_strong, self.started))
+                    // The logo gives way to the form: with the keyboard up or an error shown there is no room for it.
+                    .when(!(self.kb_lift > 1. || self.sign_in_error.is_some()), |d| d.child(crate::donut::spinning_donut(140., t.text_strong, self.started)))
                     .child(label(if self.direct_form { "Connect to your computer" } else { "Sign in to Jcode Cloud" }, t.text_strong, 22.).flex_none().w_full().min_w_0().whitespace_normal().text_center().line_height(crate::system::fs(30.))),
             )
             .child(
@@ -2673,21 +2674,47 @@ impl MobileApp {
                     .child(div().id("composer-input").debug_selector(move || if preview { "preview-composer-input" } else { "composer-input" }.into()).flex_1().min_w_0().child(composer.clone()))
                     .child(if !preview && (self.voice.busy || self.voice.starting || self.voice.recording.is_some() || self.voice.sending()) {
                         // Reuse the existing send slot. Never insert rows during a voice pull.
-                        round_button("cancel-dictation", "×", t.error, true, t)
+                        let cancel = round_button("cancel-dictation", "×", t.error, true, t)
                             .a11y_button("Discard voice recording")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 haptics::play(Haptic::Light);
                                 this.cancel_voice_animated(cx);
                                 cx.notify();
+                            }));
+                        // A recording started from the microphone button has no gesture to
+                        // release, so it needs its own way to finish.
+                        let finishing = self.voice.recording.is_some() && !self.voice.auto_send;
+                        div().flex().flex_none().items_center().gap(px(4.))
+                            .when(finishing, |d| d.child(
+                                round_button("finish-dictation", "✓", t.text_strong, true, t)
+                                    .a11y_button("Stop and transcribe")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        haptics::play(Haptic::Light);
+                                        this.toggle_voice(cx);
+                                        cx.notify();
+                                    }))))
+                            .child(cancel)
+                            .into_any_element()
+                    } else if !preview && !has_text && !processing && !local && ready && self.scene_allows_voice() {
+                        // Tap to dictate. Pulling past the end of the transcript still works too.
+                        round_button("dictate", "🎤", t.text_strong, true, t)
+                            .a11y_button("Record a voice message")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                haptics::play(Haptic::Light);
+                                this.toggle_voice(cx);
+                                cx.notify();
                             }))
+                            .into_any_element()
                     } else if processing && !has_text && !local {
                         round_button("stop", "■", t.error, ready, t)
                             .a11y_button("Stop response")
                             .when(ready, |d| d.on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
+                            .into_any_element()
                     } else {
                         round_button("send", if ready { "↑" } else { "…" }, t.text_strong, ready && has_text, t)
                             .a11y_button(if !ready { "Waiting for connection" } else if local { "Send to computer" } else if processing { "Queue follow-up" } else { "Send message" })
                             .when(ready && has_text, |d| d.on_click(cx.listener(|this, _, _, cx| this.send_draft(cx))))
+                            .into_any_element()
                     }),
             )
             .when(local, |d| d.child(label(if compact { "On your computer" } else { "On your computer · Messages run there, not in cloud" }, t.text_muted, 10.5)
