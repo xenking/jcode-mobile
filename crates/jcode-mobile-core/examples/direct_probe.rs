@@ -70,6 +70,37 @@ fn main() {
         Err(e) => println!("PAIR reuse refused: {e}"),
     }
 
+    if let Ok(attach) = std::env::var("JCODE_PROBE_ATTACH") {
+        // Read-only: attach an existing session, list sessions, send nothing, create nothing.
+        let (conn, rx, mut state) = connect(&account, Some(attach.clone()));
+        let end = Instant::now() + Duration::from_secs(30);
+        let (mut hello, mut attached) = (None, false);
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            let Ok(output) = rx.recv_timeout(left) else { break };
+            if let ConnectionOutput::Event(jcode_mobile_core::ApiEvent::HelloOk { version, server, capabilities, .. }) = &output {
+                hello = Some((*version, server.clone(), capabilities.clone()));
+            }
+            state.apply(output);
+            attached = state.session_id.as_deref() == Some(attach.as_str()) && state.phase == ConnectionPhase::Connected;
+            if attached && hello.is_some() {
+                break;
+            }
+        }
+        println!("ATTACH ok={attached} phase={:?} history_entries={} processing={}", state.phase, state.transcript.len(), state.is_processing);
+        if let Some((major, server, caps)) = &hello {
+            println!("HELLO api_major={major} server={server} capabilities={caps:?} app_pin_minor={}", jcode_mobile_core::jcode_sdk::api::API_VERSION_MINOR);
+        } else {
+            println!("HELLO none");
+        }
+        pump(&rx, &mut state, Duration::from_secs(3), |s| !s.available_models.is_empty());
+        println!("MODELS count={} routes={} current={:?}", state.available_models.len(), state.routes.len(), state.model_name);
+        conn.send(|id| Request::ListSessions { id });
+        let listed = pump(&rx, &mut state, Duration::from_secs(10), |s| !s.session_list.is_empty());
+        println!("LIST ok={listed} total={} contains_attached={}", state.session_list.len(), state.session_list.iter().any(|x| x.session_id == attach));
+        conn.stop();
+        println!("DONE read-only in {:?}", started.elapsed());
+        return;
+    }
     let (conn, rx, mut state) = connect(&account, None);
     let t = Instant::now();
     assert!(
