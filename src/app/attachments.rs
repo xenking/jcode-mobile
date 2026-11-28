@@ -279,7 +279,7 @@ impl MobileApp {
                             .bg(t.surface)
                             .text_color(t.text_strong)
                             .text_size(crate::system::fs(11.))
-                            .child("×"),
+                            .child(crate::icons::icon(crate::icons::Icon::Close, px(12.), t.text_strong)),
                     )
                     .when(!preview, |d| {
                         d.cursor_pointer()

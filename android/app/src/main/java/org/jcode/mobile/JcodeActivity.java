@@ -27,6 +27,17 @@ public final class JcodeActivity extends NativeActivity {
 
     /** Isolate newer framework types so API 26 can still load the Activity. */
     private static final class Api30 {
+        /** Dark system-bar icons on the light theme, light icons on the dark theme. */
+        static void barAppearance(JcodeActivity activity) {
+            boolean night = (activity.getResources().getConfiguration().uiMode
+                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                    == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+            int light = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            android.view.WindowInsetsController controller = activity.getWindow().getInsetsController();
+            if (controller != null) controller.setSystemBarsAppearance(night ? 0 : light, light);
+        }
+
         static void install(JcodeActivity activity) {
             android.view.View decor = activity.getWindow().getDecorView();
             decor.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -39,6 +50,7 @@ public final class JcodeActivity extends NativeActivity {
                 // Observe, do not consume or bypass DecorView's normal inset handling.
                 return view.onApplyWindowInsets(insets);
             });
+            barAppearance(activity);
             decor.requestApplyInsets();
         }
     }
@@ -111,6 +123,7 @@ public final class JcodeActivity extends NativeActivity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
+        if (android.os.Build.VERSION.SDK_INT >= 30) Api30.barAppearance(this);
         if (services != null) services.onResume(getIntent());
     }
 

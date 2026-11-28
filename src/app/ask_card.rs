@@ -75,9 +75,12 @@ impl MobileApp {
         }
     }
 
-    pub(super) fn render_ask_card(&mut self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_ask_card(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ask = self.session.pending_asks.first()?.clone();
         if self.ask_draft.request_id.as_deref() != Some(ask.request_id.as_str()) {
+            // A new card outranks the composer: give its choices the room the keyboard held.
+            window.blur(cx);
+            window.dismiss_virtual_keyboard();
             self.ask_draft = AskDraft { request_id: Some(ask.request_id.clone()), ..Default::default() };
         }
         let step = self.ask_draft.step.min(ask.questions.len().saturating_sub(1));
@@ -117,7 +120,7 @@ impl MobileApp {
                 .bg(if on { t.surface_elevated } else { t.background })
                 .cursor_pointer()
                 .active(|s| s.opacity(0.85))
-                .child(label(glyph, if on { t.accent } else { t.text_muted }, 14.).flex_none())
+                .child(crate::icons::glyph(glyph, if on { t.accent } else { t.text_muted }, 14.))
                 .child(
                     div()
                         .flex_1()
@@ -130,14 +133,18 @@ impl MobileApp {
                             d.child(label(text, t.text_secondary, 12.).w_full().whitespace_normal())
                         }),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.ask_pick(&name, multi, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.dismiss_virtual_keyboard();
+                    this.ask_pick(&name, multi, cx)
+                }))
         });
         Some(
             div()
                 .id("ask-card")
                 .debug_selector(|| "ask-card".into())
                 .w_full()
-                .max_h(px(420.))
+                // Never more than 60% of the screen; the question scrolls inside, the buttons stay put.
+                .max_h(gpui::relative(0.6))
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -147,7 +154,16 @@ impl MobileApp {
                 .bg(t.surface)
                 .border_t_1()
                 .border_color(t.border_focus)
-                .overflow_y_scroll()
+                .child(
+                    div()
+                        .id("ask-scroll")
+                        .debug_selector(|| "ask-scroll".into())
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
                 .child(
                     div()
                         .flex()
@@ -161,9 +177,11 @@ impl MobileApp {
                 .when(question.allow_other, |d| {
                     d.child(div().id("ask-other").debug_selector(|| "ask-other".into()).w_full().child(self.ask_other.clone()))
                 })
+                )
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .gap(px(8.))
                         .when(!ask.approval && !answers_on_tap(&ask.questions), |d| {
                             d.child(

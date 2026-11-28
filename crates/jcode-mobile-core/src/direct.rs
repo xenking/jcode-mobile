@@ -32,12 +32,12 @@ pub fn normalize_origin(input: &str) -> Result<String, String> {
         return Err("Enter your computer's address, like my-mac.tailnet-name.ts.net:8443".into());
     }
     let with_scheme = if input.contains("://") { input.to_owned() } else { format!("https://{input}") };
-    let url = url::Url::parse(&with_scheme).map_err(|_| "That address is not valid".to_string())?;
-    let loopback = url
-        .host_str()
-        .and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
-        .is_some_and(|ip| ip.is_loopback());
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback)) {
+    let mut url = url::Url::parse(&with_scheme).map_err(|_| "That address is not valid".to_string())?;
+    // A bare loopback address (an adb-forwarded or local test daemon) has no certificate to trust.
+    if !input.contains("://") && is_loopback(&url) {
+        url = url::Url::parse(&format!("http://{input}")).map_err(|_| "That address is not valid".to_string())?;
+    }
+    if !(url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url))) {
         return Err("Use an https address. Run `tailscale serve --https=8443 http://127.0.0.1:<gateway port>` on your computer".into());
     }
     if url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
@@ -47,6 +47,10 @@ pub fn normalize_origin(input: &str) -> Result<String, String> {
         return Err("Enter only the address, without a path".into());
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn is_loopback(url: &url::Url) -> bool {
+    url.host_str().and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok()).is_some_and(|ip| ip.is_loopback())
 }
 
 /// Pairing invites print as `123 456` or `123-456`; the daemon wants the bare code.
@@ -83,6 +87,7 @@ mod tests {
         assert_eq!(normalize_origin("my-mac.tail.ts.net:8443").unwrap(), "https://my-mac.tail.ts.net:8443");
         assert_eq!(normalize_origin(" https://my-mac.tail.ts.net/ ").unwrap(), "https://my-mac.tail.ts.net");
         assert_eq!(normalize_origin("http://127.0.0.1:7643").unwrap(), "http://127.0.0.1:7643");
+        assert_eq!(normalize_origin("127.0.0.1:7643").unwrap(), "http://127.0.0.1:7643");
         for bad in ["", "http://100.64.0.1:7643", "http://my-mac.tail.ts.net", "https://u:p@host", "https://host/path", "https://host/?x=1"] {
             assert!(normalize_origin(bad).is_err(), "{bad}");
         }

@@ -181,11 +181,7 @@ impl MobileApp {
         let mut col = div()
             .id("start-suggestions")
             .debug_selector(|| "start-suggestions".into())
-            .min_h_0()
-            .max_h(px(360.))
-            .overflow_y_scroll()
-            // Only the live panel's list decides whether a pull may begin.
-            .when(std::ptr::eq(session, &self.session), |d| d.track_scroll(&self.suggestions_scroll))
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(6.));
@@ -217,9 +213,9 @@ impl MobileApp {
                     .active(|d| d.bg(t.surface_elevated))
                     .child(div().flex_none().size(px(5.)).rounded_full().bg(if live { t.ok } else { t.text_muted }))
                     .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
-                        .child(super::label(title, t.text, 13.5).truncate())
-                        .child(super::label(location, t.text_muted, 11.).truncate()))
-                    .child(super::label("›", t.text_muted, 16.).flex_none())
+                        .child(super::label(title, t.text, 13.5).w_full().min_w_0().truncate())
+                        .child(super::label(location, t.text_muted, 11.).w_full().min_w_0().truncate()))
+                    .child(crate::icons::icon(crate::icons::Icon::ChevronRight, px(18.), t.text_muted))
                     .on_click(cx.listener(move |this, _, _, cx| this.drawer_open_session(sid.clone(), cx))),
             );
         }
@@ -249,12 +245,12 @@ impl MobileApp {
                             .flex()
                             .items_baseline()
                             .gap(px(6.))
-                            .child(div().flex_none().text_size(crate::system::fs(13.5)).text_color(t.text).child(name))
+                            .child(div().flex_none().text_size(crate::system::fs(13.5)).text_color(t.text).child(crate::labels::clip(&name, 24)))
                             .when_some(parent, |d, p| {
-                                d.child(div().min_w_0().truncate().text_size(crate::system::fs(11.)).text_color(t.text_muted).child(p))
+                                d.child(div().flex_1().min_w_0().truncate().text_size(crate::system::fs(11.)).text_color(t.text_muted).child(p))
                             }),
                     )
-                    .child(div().flex_none().text_size(crate::system::fs(14.)).text_color(t.text_muted).child("›"))
+                    .child(crate::icons::icon(crate::icons::Icon::ChevronRight, px(18.), t.text_muted))
                     .on_click(cx.listener(move |this, _, _, cx| this.start_in_dir(dir.clone(), cx))),
             );
         }

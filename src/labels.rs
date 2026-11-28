@@ -191,15 +191,24 @@ pub fn cloud_location(path: Option<&str>) -> (String, Option<String>) {
     let Some(trimmed) = path.map(|p| p.trim().trim_end_matches('/')).filter(|p| !p.is_empty()) else {
         return ("~".into(), None);
     };
-    const HOME: &str = "/home/ec2-user";
-    if trimmed == HOME {
+    // The cloud VM's home, or a Mac/Linux home (`/Users/<name>`, `/home/<name>`).
+    let home = ["/home/ec2-user"].into_iter().find(|h| trimmed == *h || trimmed.starts_with(&format!("{h}/")))
+        .map(str::to_string)
+        .or_else(|| {
+            let mut parts = trimmed.splitn(4, '/');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(""), Some("Users" | "home"), Some(user)) if !user.is_empty() => Some(format!("/{}/{user}", trimmed.split('/').nth(1)?)),
+                _ => None,
+            }
+        });
+    if home.as_deref() == Some(trimmed) {
         return ("~".into(), None);
     }
     let Some((parent, name)) = trimmed.rsplit_once('/') else {
         return (trimmed.into(), None);
     };
     let parent = if parent.is_empty() { "/" } else { parent };
-    let parent = match parent.strip_prefix(HOME) {
+    let parent = match home.as_deref().and_then(|h| parent.strip_prefix(h)) {
         Some("") => "~".to_string(),
         Some(rest) if rest.starts_with('/') => format!("~{rest}"),
         _ => parent.to_string(),
@@ -207,8 +216,29 @@ pub fn cloud_location(path: Option<&str>) -> (String, Option<String>) {
     (name.to_string(), Some(parent))
 }
 
+/// `text` cut to at most `max` characters with a trailing ellipsis. For short labels
+/// that must keep their natural width yet never push their row wider than the screen.
+pub fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
 #[cfg(test)]
 mod location_tests {
+    #[test]
+    fn mac_and_linux_homes_read_as_tilde_and_long_names_clip() {
+        use super::cloud_location as l;
+        assert_eq!(l(Some("/Users/xenking")), ("~".into(), None));
+        assert_eq!(l(Some("/Users/xenking/Projects/app")), ("app".into(), Some("~/Projects".into())));
+        assert_eq!(l(Some("/home/vlad/src/app")), ("app".into(), Some("~/src".into())));
+        assert_eq!(l(Some("/Users")), ("Users".into(), Some("/".into())));
+        assert_eq!(super::clip("short", 10), "short");
+        assert_eq!(super::clip("openrig-live-model-proof", 10), "openrig-l…");
+    }
+
     #[test]
     fn cloud_paths_read_like_desktop() {
         use super::cloud_location as l;

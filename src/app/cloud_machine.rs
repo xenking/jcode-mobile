@@ -220,7 +220,7 @@ impl MobileApp {
                             t.text_muted,
                             12.,
                         )
-                        .truncate(),
+                        .w_full().min_w_0().truncate(),
                     ),
             );
         if let Some(r) = resources {
@@ -249,7 +249,7 @@ impl MobileApp {
                         .flex_col()
                         .gap(px(3.))
                         .child(label(name, t.text_muted, 10.))
-                        .child(label(value, t.text, 11.).truncate()),
+                        .child(label(value, t.text, 11.).w_full().min_w_0().truncate()),
                 );
             }
             card = card.child(row).child(label(

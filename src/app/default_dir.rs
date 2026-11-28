@@ -53,7 +53,7 @@ impl MobileApp {
         let help = if invalid {
             ("Use an absolute path, like /home/you/project.", t.error)
         } else if saved.is_empty() {
-            ("New sessions start in the cloud machine's home directory.", t.text_muted)
+            ("New sessions start in the server's home directory.", t.text_muted)
         } else {
             ("New sessions start here unless you pick another directory.", t.text_muted)
         };

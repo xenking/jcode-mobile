@@ -11,6 +11,7 @@ mod donut;
 mod donut_field;
 mod gestures;
 mod haptics;
+mod icons;
 mod ios_ext;
 mod labels;
 mod markdown;
@@ -56,31 +57,77 @@ fn load_fonts(cx: &App) {
 }
 
 /// Bundled SVG icons (shared with jcode-desktop's `assets/icons`).
-struct Assets;
+pub(crate) struct Assets;
 
 impl gpui::AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(match path {
-            "icons/plus.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/plus.svg"))),
+            "icons/arrow-down.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/arrow-down.svg"))),
             "icons/arrow-up.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/arrow-up.svg"))),
+            "icons/backspace.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/backspace.svg"))),
+            "icons/check.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/check.svg"))),
+            "icons/checkbox.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/checkbox.svg"))),
+            "icons/checkbox-checked.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/checkbox-checked.svg"))),
+            "icons/chevron-down.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/chevron-down.svg"))),
+            "icons/chevron-left.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/chevron-left.svg"))),
+            "icons/chevron-right.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/chevron-right.svg"))),
+            "icons/chevron-up.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/chevron-up.svg"))),
+            "icons/close.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/close.svg"))),
             "icons/cloud.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/cloud.svg"))),
-            "icons/git-branch.svg" => Some(Cow::Borrowed(include_bytes!(
-                "../assets/icons/git-branch.svg"
-            ))),
-            "icons/refresh.svg" => {
-                Some(Cow::Borrowed(include_bytes!("../assets/icons/refresh.svg")))
-            }
+            "icons/cloud-off.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/cloud-off.svg"))),
+            "icons/dot.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/dot.svg"))),
+            "icons/git-branch.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/git-branch.svg"))),
+            "icons/hand.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/hand.svg"))),
+            "icons/info.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/info.svg"))),
+            "icons/mail.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/mail.svg"))),
+            "icons/menu.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/menu.svg"))),
+            "icons/minus.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/minus.svg"))),
+            "icons/plus.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/plus.svg"))),
+            "icons/refresh.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/refresh.svg"))),
+            "icons/ring.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/ring.svg"))),
+            "icons/search.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/search.svg"))),
+            "icons/settings.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/settings.svg"))),
+            "icons/shift.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/shift.svg"))),
+            "icons/spinner.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/spinner.svg"))),
+            "icons/stop.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/stop.svg"))),
+            "icons/swap.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/swap.svg"))),
+            "icons/warning.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/warning.svg"))),
             _ => None,
         })
     }
 
     fn list(&self, _path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
         Ok(vec![
-            "icons/plus.svg".into(),
+            "icons/arrow-down.svg".into(),
             "icons/arrow-up.svg".into(),
+            "icons/backspace.svg".into(),
+            "icons/check.svg".into(),
+            "icons/checkbox.svg".into(),
+            "icons/checkbox-checked.svg".into(),
+            "icons/chevron-down.svg".into(),
+            "icons/chevron-left.svg".into(),
+            "icons/chevron-right.svg".into(),
+            "icons/chevron-up.svg".into(),
+            "icons/close.svg".into(),
             "icons/cloud.svg".into(),
+            "icons/cloud-off.svg".into(),
+            "icons/dot.svg".into(),
             "icons/git-branch.svg".into(),
+            "icons/hand.svg".into(),
+            "icons/info.svg".into(),
+            "icons/mail.svg".into(),
+            "icons/menu.svg".into(),
+            "icons/minus.svg".into(),
+            "icons/plus.svg".into(),
             "icons/refresh.svg".into(),
+            "icons/ring.svg".into(),
+            "icons/search.svg".into(),
+            "icons/settings.svg".into(),
+            "icons/shift.svg".into(),
+            "icons/spinner.svg".into(),
+            "icons/stop.svg".into(),
+            "icons/swap.svg".into(),
+            "icons/warning.svg".into(),
         ])
     }
 }

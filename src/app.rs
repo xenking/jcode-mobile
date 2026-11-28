@@ -387,7 +387,7 @@ impl MobileApp {
 
         let prefs = if offline { Prefs::default() } else { PrefsStore::default_location().load() };
         let default_dir_input = cx.new(|cx| {
-            let mut t = TextInput::new("Cloud home (server default)", cx);
+            let mut t = TextInput::new("Home (server default)", cx);
             t.bare = true;
             t.config = TextInputConfiguration {
                 input_action: TextInputAction::Done,
@@ -1094,7 +1094,7 @@ impl MobileApp {
                             .justify_center()
                             .child(div().w(px(36.)).h(px(5.)).rounded_full().bg(t.text_muted)),
                     )
-                    .child(label(title, t.text_strong, 16.).px(px(20.)).pt(px(8.)).truncate())
+                    .child(label(title, t.text_strong, 16.).px(px(20.)).pt(px(8.)).w_full().min_w_0().truncate())
                     .child(list),
             )
             .into_any_element()
@@ -1341,7 +1341,7 @@ fn pill(id: &'static str, text: impl Into<SharedString>, t: &Theme) -> gpui::Sta
         .whitespace_nowrap()
         .overflow_hidden()
         .cursor_pointer()
-        .child(div().min_w_0().truncate().child(text.into()))
+        .child(div().min_w_0().w_full().min_w_0().truncate().child(text.into()))
 }
 
 /// Outlined, fully rounded action (desktop's composer/tab outline language).
@@ -1405,10 +1405,6 @@ fn orb_row(orb: &Entity<gpui_thinking_orbs::ThinkingOrb>, text: impl Into<Shared
         .gap(px(8.))
         .child(div().flex_none().size(px(20.)).child(orb.clone()))
         .child(label(text, color, 12.))
-}
-
-fn spinner_glyph(step: usize) -> &'static str {
-    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][step % 8]
 }
 
 impl MobileApp {
@@ -1478,8 +1474,8 @@ impl MobileApp {
                     .items_center()
                     .justify_center()
                     .gap(px(18.))
-                    .child(crate::donut::spinning_donut(140., t.text_strong, self.started))
-                    .child(label(if self.direct_form { "Connect to your computer" } else { "Sign in to Jcode Cloud" }, t.text_strong, 22.).w_full().min_w_0().whitespace_normal().text_center().line_height(crate::system::fs(30.))),
+                    .child(crate::donut::spinning_donut(if self.kb_lift > 1. || self.sign_in_error.is_some() { 72. } else { 140. }, t.text_strong, self.started))
+                    .child(label(if self.direct_form { "Connect to your computer" } else { "Sign in to Jcode Cloud" }, t.text_strong, 22.).flex_none().w_full().min_w_0().whitespace_normal().text_center().line_height(crate::system::fs(30.))),
             )
             .child(
                 div()
@@ -1520,7 +1516,7 @@ impl MobileApp {
                                 .active(|s| s.opacity(0.85))
                                 .when(!waiting, |d| d.child(gpui::img(google_mark()).size(px(18.)).flex_none()))
                                 .child(if waiting {
-                                    format!("{} Waiting for Google… (tap to cancel)", spinner_glyph(self.spinner_step))
+                                    "Waiting for Google… (tap to cancel)".to_string()
                                 } else {
                                     "Continue with Google".into()
                                 })
@@ -1720,7 +1716,7 @@ impl MobileApp {
                     d.child(
                         label(title.clone(), if focused { t.text_strong } else { t.text_secondary }, 12.)
                             .min_w_0()
-                            .truncate(),
+                            .w_full().min_w_0().truncate(),
                     )
                 });
             strip = strip.child(
@@ -1777,7 +1773,7 @@ impl MobileApp {
                     .text_color(t.text_secondary)
                     .text_size(crate::system::fs(16.))
                     .cursor_pointer()
-                    .child("≡")
+                    .child(crate::icons::icon(crate::icons::Icon::Menu, px(22.), t.text_secondary))
                     .on_click(cx.listener(|this, _, window, cx| this.open_drawer(window, cx))),
             )
             .child(strip)
@@ -1938,7 +1934,8 @@ impl MobileApp {
         div().flex_1().min_h_0().flex().flex_col().relative()
             .child(self.render_header(t, cx))
             .child(panels)
-            .child(self.render_git_handle(t, cx))
+            // The Git panel reads over a Jcode Cloud machine; a direct pairing has none.
+            .children((!self.account.as_ref().is_some_and(direct::is_direct)).then(|| self.render_git_handle(t, cx)))
             .when(self.git_info.open, |d| d.child(self.render_git_panel(t, cx)))
             .into_any_element()
     }
@@ -2072,9 +2069,18 @@ impl MobileApp {
         let body = if empty {
             // Desktop's fresh session: the question sits just above the composer,
             // with recent cloud dirs as quick nav in the space above it.
+            // One scroll surface for the whole start screen, so the session and
+            // directory rows are never clipped mid-row: it grows past the screen
+            // and scrolls with touch drag and fling like any list.
             div()
+                .id("home-scroll")
+                .debug_selector(|| "home-scroll".into())
                 .flex_1()
                 .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.suggestions_scroll)
+                .child(div()
+                .min_h_full()
                 .flex()
                 .flex_col()
                 .justify_end()
@@ -2093,7 +2099,7 @@ impl MobileApp {
                 })
                 .child(label("What would you like to work on?", t.text, 20.).line_height(crate::system::fs(28.)))
                 .children(self.render_computer_stats(t))
-                .children(recent)
+                .children(recent))
                 .into_any_element()
         } else {
             div()
@@ -2158,7 +2164,7 @@ impl MobileApp {
                             .text_color(t.text_strong)
                             .cursor_pointer()
                             .active(|s| s.bg(t.surface))
-                            .child("↓")
+                            .child(crate::icons::icon(crate::icons::Icon::ArrowDown, px(22.), t.text_strong))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.stream_motion.reset();
                                 this.follow = true;
@@ -2180,7 +2186,7 @@ impl MobileApp {
             })
             .when(!empty, |d| d.children(self.pinned_todos(t, cx)))
             .child(body)
-            .children(self.render_ask_card(t, cx))
+            .children(self.render_ask_card(t, window, cx))
             .child(self.render_composer(t, window, cx))
             .into_any_element();
         self.feel_voice_surface(content, t, cx)
@@ -2219,7 +2225,7 @@ impl MobileApp {
         let pips = move |items: Vec<&jcode_mobile_core::jcode_sdk::todo::TodoItem>| {
             div().flex().flex_wrap().items_center().children(items.into_iter().map(move |x| {
                 let (g, col) = pip_of(todos::mark(x));
-                label(g, col, 11.)
+                crate::icons::glyph(g, col, 11.)
             }))
         };
         let item_row = move |x: &jcode_mobile_core::jcode_sdk::todo::TodoItem| {
@@ -2254,10 +2260,10 @@ impl MobileApp {
             }));
         let header = div().flex().items_center().gap(px(10.)).min_w_0()
             .child(header_pips)
-            .child(label(if all_done { "✓ done".to_string() } else { format!("{done}/{total}") }, if all_done { done_c } else { meta_c }, 12.).flex_none())
-            .child(label(if expanded { "▴" } else { "▾" }, meta_c, 12.).flex_none());
+            .child(label(if all_done { "done".to_string() } else { format!("{done}/{total}") }, if all_done { done_c } else { meta_c }, 12.).flex_none())
+            .child(crate::icons::glyph(if expanded { "▴" } else { "▾" }, meta_c, 12.));
         let intention = board.intention.clone().or(board.title.clone());
-        let blockers: Vec<_> = board.blockers().map(|(x, r)| format!("✋ {}: {r}", x.content)).collect();
+        let blockers: Vec<_> = board.blockers().map(|(x, r)| format!("Blocked: {}: {r}", x.content)).collect();
 
         let lane_view = |lane: &todos::Lane, named: bool| {
             div().flex().flex_col().gap(px(4.))
@@ -2279,7 +2285,7 @@ impl MobileApp {
                         .when_some(p.number.filter(|_| staged), |d, num| d.child(
                             div().flex().items_center().gap(px(8.)).pb(px(2.)).border_b_1().border_color(t.border)
                                 .child(label(format!("Phase {num}"), lc, 12.).font_weight(gpui::FontWeight::BOLD))
-                                .child(label(if p.done() { "✓".into() } else { format!("{n_done}/{n}") }, lc, 11.))
+                                .child(if p.done() { crate::icons::glyph("✓", lc, 11.) } else { label(format!("{n_done}/{n}"), lc, 11.).into_any_element() })
                                 .when(Some(i) == current, |d| d.child(label("current", active_c, 10.)))))
                         .children(p.lanes.iter().map(|l| lane_view(l, named)))
                 }))
@@ -2301,7 +2307,7 @@ impl MobileApp {
             .mx(px(14.)).my(px(6.)).px(px(12.)).py(px(9.)).rounded(px(12.))
             .bg(t.surface).border_1().border_color(t.border).cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| { this.todos_expanded = !this.todos_expanded; cx.notify(); }))
-            .when_some(intention, |d, i| d.child(label(i, meta_c, 11.).truncate().pb(px(4.))))
+            .when_some(intention, |d, i| d.child(label(i, meta_c, 11.).w_full().min_w_0().truncate().pb(px(4.))))
             .child(header)
             .when(!all_done || expanded, |d| d.child(body))
             .children(blockers.into_iter().map(|b| label(b, warn_c, 11.).pt(px(4.))))
@@ -2396,12 +2402,12 @@ impl MobileApp {
                         haptics::play(Haptic::Selection);
                         cx.notify();
                     }))
-                    .child(div().flex_none().text_color(t.text_muted).child(notice.glyph))
-                    .child(div().flex_1().min_w_0().truncate().debug_selector({ let id = id.clone(); move || format!("{id}-summary") }).child(notice.title))
+                    .child(crate::icons::glyph(notice.glyph, t.text_muted, 13.))
+                    .child(div().flex_1().min_w_0().w_full().min_w_0().truncate().debug_selector({ let id = id.clone(); move || format!("{id}-summary") }).child(notice.title))
                     .child(div().flex_none().text_color(t.text_muted)
                         .debug_selector(move || tokens_id.clone())
                         .child(token_label))
-                    .child(div().flex_none().text_color(t.text_muted).child(if expanded { "▴" } else { "▾" })))
+                    .child(crate::icons::glyph(if expanded { "▴" } else { "▾" }, t.text_muted, 13.)))
                 // Images remain available even when the machine text is collapsed.
                 .children(self.render_prompt_photos(images, t, cx)
                     .map(|photos| photos.debug_selector(move || images_id.clone())))
@@ -2484,7 +2490,7 @@ impl MobileApp {
     fn tool_line(&self, call: &jcode_mobile_core::ToolCall, expanded_tools: &std::collections::HashSet<String>, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let expanded = expanded_tools.contains(&call.id);
         let (glyph, color) = match &call.status {
-            ToolStatus::StreamingInput | ToolStatus::Running => (spinner_glyph(self.spinner_step), t.warning),
+            ToolStatus::StreamingInput | ToolStatus::Running => ("", t.warning),
             ToolStatus::Unknown => ("·", t.text_muted),
             ToolStatus::Succeeded => ("✓", t.ok),
             ToolStatus::Failed(_) => ("✗", t.error),
@@ -2520,11 +2526,14 @@ impl MobileApp {
                     .items_center()
                     .gap(px(6.))
                     .text_size(crate::system::fs(12.))
-                    .child(div().flex_none().text_color(color).child(glyph))
-                    .child(div().flex_shrink_0().max_w(px(104.)).truncate().text_color(t.text).child(call.name.clone()))
+                    .child(match &call.status {
+                        ToolStatus::StreamingInput | ToolStatus::Running => crate::icons::spinner(self.spinner_step, 14., color).into_any_element(),
+                        _ => crate::icons::glyph(glyph, color, 12.),
+                    })
+                    .child(div().flex_none().text_color(t.text).child(crate::labels::clip(&call.name, 18)))
                     .when(!headline.is_empty(), |d| {
                         d.child(div().flex_none().text_color(t.text_muted).child("·"))
-                            .child(div().flex_1().min_w_0().truncate().text_color(t.text_secondary).child(headline))
+                            .child(div().flex_1().min_w_0().w_full().min_w_0().truncate().text_color(t.text_secondary).child(headline))
                     }),
             )
             .when(expanded, |d| {
@@ -2748,19 +2757,18 @@ impl MobileApp {
                             )
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .flex_shrink_1()
-                                    .truncate()
+                                    .flex_none()
                                     .text_size(crate::system::fs(11.5))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(t.text_secondary)
-                                    .child(name),
+                                    .child(crate::labels::clip(&name, 22)),
                             )
                             .when_some(parent, |d, p| {
                                 d.child(
                                     div()
+                                        .flex_1()
                                         .min_w_0()
-                                        .truncate()
+                                        .w_full().min_w_0().truncate()
                                         .text_size(crate::system::fs(10.5))
                                         .text_color(t.text_muted)
                                         .child(p),
@@ -2898,12 +2906,13 @@ impl MobileApp {
 
     fn render_settings(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.session;
+        let paired = self.account.as_ref().is_some_and(direct::is_direct);
         let info = [
             (
-                if self.account.as_ref().is_some_and(direct::is_direct) { "Computer" } else { "Account" },
+                if paired { "Computer" } else { "Account" },
                 self.account.as_ref().and_then(|a| a.email.clone()),
             ),
-            ("Machine", Some(self.settings_machine_label())),
+            ("Machine", Some(self.settings_machine_label()).filter(|_| !paired)),
             ("Version", s.server_version.clone()),
             ("Model", s.model_name.clone()),
             ("Provider", s.provider_name.clone()),
@@ -2930,7 +2939,7 @@ impl MobileApp {
                             .cursor_pointer()
                             .text_color(t.text_strong)
                             .text_size(crate::system::fs(13.))
-                            .child("‹ back")
+                            .child(div().flex().items_center().gap(px(2.)).child(crate::icons::icon(crate::icons::Icon::ChevronLeft, px(16.), t.text_strong)).child("back"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.feel_back();
                                 cx.notify()
@@ -2946,7 +2955,7 @@ impl MobileApp {
                         .flex_col()
                         .gap(px(14.))
                         .p(px(16.))
-                        .child(div().flex().flex_col().gap(px(8.)).children(info.into_iter().map(|(k, v)| {
+                        .child(div().flex().flex_col().gap(px(8.)).children(info.into_iter().filter(|(k, v)| *k != "Machine" || v.is_some()).map(|(k, v)| {
                             div()
                                 .flex()
                                 .justify_between()
@@ -2955,6 +2964,7 @@ impl MobileApp {
                                 .child(div().flex_none().text_color(t.text_muted).child(k))
                                 .child(
                                     div()
+                                        .flex_1()
                                         .min_w_0()
                                         .truncate()
                                         .text_color(t.text)
@@ -3047,7 +3057,7 @@ fn picker_row(
                 .child(label(title, if available { t.text } else { t.text_muted }, 14.))
                 .when(!detail.is_empty(), |d| d.child(label(detail, t.text_muted, 11.))),
         )
-        .when(selected, |d| d.child(label("✓", t.text_strong, 14.)))
+        .when(selected, |d| d.child(crate::icons::glyph("✓", t.text_strong, 14.)))
 }
 
 fn round_button(id: &'static str, glyph: &'static str, fg: Hsla, enabled: bool, t: &Theme) -> gpui::Stateful<gpui::Div> {
@@ -3074,10 +3084,9 @@ fn round_button(id: &'static str, glyph: &'static str, fg: Hsla, enabled: bool, 
                 .debug_selector(move || format!("{id}-icon"))
                 .size(px(20.)).flex_none().flex().items_center().justify_center()
                 .text_size(px(20.)).line_height(px(20.))
-                .child(match glyph {
-                    "+" => gpui::svg().path("icons/plus.svg").size(px(20.)).text_color(fg).into_any_element(),
-                    "↑" => gpui::svg().path("icons/arrow-up.svg").size(px(20.)).text_color(fg).into_any_element(),
-                    _ => div().child(glyph).into_any_element(),
+                .child(match crate::icons::for_glyph(glyph) {
+                    Some(which) => crate::icons::icon(which, px(20.), fg).into_any_element(),
+                    None => div().child(glyph).into_any_element(),
                 })))
 }
 
@@ -3104,7 +3113,7 @@ fn banner(msg: &str, tint: Hsla, t: &Theme) -> gpui::Div {
         .border_1()
         .border_color(with_alpha(tint, 0.3))
         .overflow_hidden()
-        .child(label("✗", tint, 12.).absolute().left(px(10.)).top(px(8.)))
+        .child(crate::icons::icon(crate::icons::Icon::Close, px(14.), tint).absolute().left(px(10.)).top(px(9.)))
         // Use block layout, not a flex text item: native GPUI can otherwise
         // reserve wrapped height while painting an intrinsic-width single line.
         .child(

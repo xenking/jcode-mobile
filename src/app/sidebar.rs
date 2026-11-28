@@ -238,7 +238,7 @@ impl MobileApp {
                 .gap(px(8.))
                 .rounded(px(10.))
                 .bg(t.surface)
-                .child(div().flex_none().text_size(crate::system::fs(13.)).text_color(t.text_muted).child("⌕"))
+                .child(crate::icons::icon(crate::icons::Icon::Search, crate::system::fs(16.), t.text_muted))
                 .child(div().id("drawer-search-input").debug_selector(|| "drawer-search-input".into()).flex_1().min_w_0().child(self.drawer_search.clone())),
         )
     }
@@ -293,7 +293,7 @@ impl MobileApp {
                     .active(|el| el.opacity(0.7))
                     .text_size(crate::system::fs(16.))
                     .text_color(t.text_secondary)
-                    .child("↻")
+                    .child(crate::icons::icon(crate::icons::Icon::Refresh, crate::system::fs(18.), t.text_secondary))
                     .on_click(cx.listener(|this, _, _, cx| {
                         crate::haptics::play(crate::haptics::Haptic::Light);
                         this.send(|id| Request::ListSessions { id });
@@ -360,7 +360,7 @@ impl MobileApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .w_full().min_w_0().truncate()
                             .text_size(crate::system::fs(14.))
                             .text_color(if active { t.text_strong } else { t.text })
                             .child(title),
@@ -378,7 +378,7 @@ impl MobileApp {
                             .justify_center()
                             .text_size(crate::system::fs(15.))
                             .text_color(t.text_muted)
-                            .child("×")
+                            .child(crate::icons::icon(crate::icons::Icon::Close, px(16.), t.text_muted))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(id, cx);
@@ -395,7 +395,10 @@ impl MobileApp {
         let mut list = div().id("drawer-overview")
             .debug_selector(|| "drawer-overview".into())
             .overflow_y_scroll().flex().flex_col().pb(px(8.));
-        list = list.child(self.render_synced_sessions(t, cx));
+        // Synced sessions come from Jcode Cloud; a direct pairing has none.
+        if self.cloud_account().is_some() {
+            list = list.child(self.render_synced_sessions(t, cx));
+        }
         // Any tab's list will do; the active one may not have fetched yet.
         let sessions = std::iter::once(&self.session.session_list)
             .chain(self.parked.iter().map(|p| &p.session.session_list))
@@ -483,7 +486,7 @@ impl MobileApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .w_full().min_w_0().truncate()
                                 .text_size(crate::system::fs(13.))
                                 .line_height(relative(1.2))
                                 .text_color(if live { t.text_strong } else { t.text })
@@ -562,7 +565,7 @@ impl MobileApp {
                         };
                         cx.notify();
                     }))
-                    .child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child(if expanded { "⌄" } else { "›" }))
+                    .child(crate::icons::icon(if expanded { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::ChevronRight }, px(16.), t.text_muted))
                     .child(
                         gpui::svg()
                             .flex_none()
@@ -571,9 +574,9 @@ impl MobileApp {
                             .h(px(8.))
                             .text_color(t.text_muted),
                     )
-                    .child(div().flex_none().text_size(crate::system::fs(12.)).text_color(t.text_secondary).child(name))
+                    .child(div().flex_none().text_size(crate::system::fs(12.)).text_color(t.text_secondary).child(crate::labels::clip(&name, 26)))
                     .when_some(parent, |d, parent| {
-                        d.child(div().min_w_0().truncate().text_size(crate::system::fs(11.)).text_color(t.text_muted).child(parent))
+                        d.child(div().flex_1().min_w_0().w_full().truncate().text_size(crate::system::fs(11.)).text_color(t.text_muted).child(parent))
                     })
                     .child(div().flex_1())
                     .child(
@@ -606,7 +609,7 @@ impl MobileApp {
                 directories = directories.child(
                     div().id(gpui::SharedString::from(format!("drawer-directory-sessions-{}", dir.as_deref().unwrap_or(""))))
                         .debug_selector(move || sessions_selector.clone())
-                        .flex_1().min_h_0().overflow_y_scroll().child(contents),
+                        .min_h_0().overflow_y_scroll().child(contents),
                 );
             }
         }
@@ -657,12 +660,12 @@ impl MobileApp {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .w_full().min_w_0().truncate()
                     .text_size(crate::system::fs(12.))
                     .text_color(t.text_strong)
                     .child(email),
             )
-            .child(div().flex_none().text_size(crate::system::fs(16.)).text_color(t.text_muted).child("⚙"))
+            .child(crate::icons::icon(crate::icons::Icon::Settings, crate::system::fs(20.), t.text_muted))
     }
 }
 

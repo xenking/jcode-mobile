@@ -447,7 +447,7 @@ impl MobileApp {
                                     .when(deleted, |d| d.line_through())
                                     .flex_none()
                                     .max_w_full()
-                                    .truncate(),
+                                    .w_full().min_w_0().truncate(),
                             )
                             .when(!dir.is_empty(), |d| {
                                 d.child(
@@ -541,7 +541,7 @@ impl MobileApp {
                             ),
                     )
                     .child(label(hash.chars().take(7).collect::<String>(), if local { local_color() } else { ref_color() }, 11.).flex_none())
-                    .child(label(subject.to_owned(), if head { t.text } else { t.text_secondary }, 12.5).flex_1().min_w_0().truncate())
+                    .child(label(subject.to_owned(), if head { t.text } else { t.text_secondary }, 12.5).flex_1().min_w_0().w_full().min_w_0().truncate())
                     .child(label(compact_age(age), t.text_muted, 10.5).flex_none()),
             );
         }
@@ -580,7 +580,7 @@ impl MobileApp {
             .pl(px(26.))
             .cursor_pointer()
             .child(label(
-                if expanded { "Show fewer ▴".to_string() } else { format!("{hidden} more {noun} ▾") },
+                if expanded { "Show fewer".to_string() } else { format!("{hidden} more {noun}") },
                 t.text_muted,
                 11.,
             ))
@@ -880,10 +880,10 @@ impl MobileApp {
                 )
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .min_w_0()
-                .truncate(),
+                .w_full().min_w_0().truncate(),
             )
             .when_some(snapshot.filter(|s| s.ahead > 0), |d, s| d.child(chip(format!("↑{}", s.ahead), local_color())))
-            .when_some(snapshot.filter(|s| s.behind > 0), |d, s| d.child(chip(format!("↓{}", s.behind), t.warning)))
+            .when_some(snapshot.filter(|s| s.behind > 0), |d, s| d.child(chip(format!("{} behind", s.behind), t.warning)))
             .child(div().flex_1())
             .child(
                 icon_button(
@@ -907,7 +907,7 @@ impl MobileApp {
                         this.git_info.open = false;
                         cx.notify();
                     }))
-                    .child(label("✕", t.text_secondary, 15.)),
+                    .child(crate::icons::icon(crate::icons::Icon::Close, px(18.), t.text_secondary)),
             );
 
         let body = div()
