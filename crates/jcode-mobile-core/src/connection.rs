@@ -162,6 +162,10 @@ impl Connection {
 enum Failure {
     /// Retrying cannot help (sign-in expired, no subscription, bad host key).
     Fatal(String),
+    /// Fatal for a first connect (a wrong address stays wrong), but transient once the link has
+    /// worked: a daemon that is restarting, or `tailscale serve` with no backend, answers
+    /// with something that is not a Harness gateway for a few seconds.
+    FatalUntilConnected(String),
     Retry(String),
     Stopped,
 }
@@ -176,14 +180,26 @@ fn classify(e: jcode_sdk::Error) -> Failure {
         // A revoked token, a wrong address or an untrusted certificate stay
         // wrong however often they are retried. Name resolution, refusal and
         // timeouts are a tailnet that is down or a Mac that is asleep.
+        ErrorKind::Paired(PairedFailure::WrongOrigin) => Failure::FatalUntilConnected(e.message),
+        // A saved session that no longer exists, or whose folder is gone from the computer
+        // (about one in five recent sessions), never opens however often it is retried.
+        ErrorKind::Harness(jcode_sdk::api::ErrorCode::UnknownSession) => Failure::Fatal(unopenable_session(&e.message)),
         ErrorKind::Paired(
             PairedFailure::Revoked
-            | PairedFailure::WrongOrigin
             | PairedFailure::TooOld
             | PairedFailure::NoToken
             | PairedFailure::Tls,
         ) => Failure::Fatal(e.message),
         _ => Failure::Retry(e.message),
+    }
+}
+
+/// The daemon refuses to resume a session whose directory is gone ("Remote working directory
+/// must exist and be a directory on the server: /path"). Say what that means on a phone.
+fn unopenable_session(message: &str) -> String {
+    match message.split_once("directory on the server: ") {
+        Some((_, path)) => format!("This session's folder no longer exists on your computer: {path}"),
+        None => message.to_owned(),
     }
 }
 
@@ -207,6 +223,7 @@ fn error_event(kind: &ErrorKind) -> &'static str {
         ErrorKind::UnsupportedTransport => "connection error unsupported transport",
         ErrorKind::EventBufferOverflow => "connection error event buffer overflow",
         ErrorKind::Cancelled => "connection error cancelled",
+        ErrorKind::CloudNotConfigured => "connection error cloud not configured",
         ErrorKind::CloudAuth => "connection error cloud auth",
         ErrorKind::CloudNotEntitled => "connection error cloud not entitled",
         ErrorKind::HostKeyMismatch => "connection error host key mismatch",
@@ -358,6 +375,11 @@ fn run(
     let mut fork_from = config.fork_from.clone();
     let inbox = Mutex::new(Inbox { rx: commands, queued: vec![], stopped: false, woken: false });
     let mut attempt: u32 = 0;
+    // Consecutive connections that dropped before the history arrived. A connection that
+    // attaches and then dies on every history request is not a flaky network: retrying
+    // forever (each success resets `attempt`) left the screen blank with no explanation.
+    let mut without_history: u32 = 0;
+    let mut ever_connected = false;
     loop {
         let started = std::time::Instant::now();
         phase(if attempt == 0 { ConnectionPhase::Connecting } else { ConnectionPhase::Reconnecting { attempt } });
@@ -403,6 +425,7 @@ fn run(
         let last_error: String = match outcome {
             Ok((client, session, stream)) => {
                 crate::timing::stage("session ready", started.elapsed());
+                ever_connected = true;
                 let sid = session.session_id.clone();
                 target_session = Some(sid.clone());
                 phase(ConnectionPhase::Connected);
@@ -415,19 +438,32 @@ fn run(
                 }));
                 let busy = session_is_busy(&session.status);
                 emit(ConnectionOutput::Event(ApiEvent::Attached { session, pending_ask_ids: None }));
-                if session_loop(&client, &sid, busy, &stream, &inbox, &emit, started, std::mem::take(&mut showed_cached)) {
+                let history_ok = std::cell::Cell::new(false);
+                if session_loop(&history_ok, &client, &sid, busy, &stream, &inbox, &emit, started, std::mem::take(&mut showed_cached)) {
                     break;
                 }
                 crate::timing::stage("session lost after", started.elapsed());
+                without_history = if history_ok.get() { 0 } else { without_history + 1 };
+                if without_history >= MAX_CONNECTIONS_WITHOUT_HISTORY {
+                    phase(ConnectionPhase::Failed {
+                        reason: "This conversation could not be loaded: the connection dropped every time it was sent. Tap to try again.".into(),
+                    });
+                    return;
+                }
                 "Connection lost".into()
             }
             Err(Failure::Stopped) => break,
+            Err(Failure::FatalUntilConnected(reason)) if !ever_connected => {
+                crate::timing::event("session fatal", &reason);
+                phase(ConnectionPhase::Failed { reason });
+                return;
+            }
             Err(Failure::Fatal(reason)) => {
                 crate::timing::event("session fatal", &reason);
                 phase(ConnectionPhase::Failed { reason });
                 return;
             }
-            Err(Failure::Retry(e)) => {
+            Err(Failure::Retry(e) | Failure::FatalUntilConnected(e)) => {
                 crate::timing::stage("session connect failed", started.elapsed());
                 crate::timing::event("session connect error", &e);
                 e
@@ -458,10 +494,14 @@ fn run(
     phase(ConnectionPhase::Disconnected);
 }
 
+/// How many times in a row a connection may drop before its history arrives.
+const MAX_CONNECTIONS_WITHOUT_HISTORY: u32 = 3;
+
 /// Pump events and requests until the link drops (false) or stop (true).
 /// Requests run on short-lived threads so a slow reply never stalls the
 /// stream; their outcomes come back over `results`.
 fn session_loop(
+    history_ok: &std::cell::Cell<bool>,
     client: &JcodeClient,
     sid: &str,
     attached_busy: bool,
@@ -525,6 +565,7 @@ fn session_loop(
                     crate::timing::stage("session history", started.elapsed());
                 }
                 initial_history_seen = true;
+                history_ok.set(true);
                 if history_superseded {
                     if showed_cached {
                         // The screen still shows the cached snapshot. Refetch
@@ -804,6 +845,16 @@ mod tests {
             assert!(matches!(classify(jcode_sdk::Error::new(kind, private)), Failure::Fatal(message) if message == private));
         }
         assert!(matches!(classify(jcode_sdk::Error::new(ErrorKind::Cancelled, private)), Failure::Stopped));
+        // A session whose folder is gone never opens; a wrong-looking origin is only fatal before the first success.
+        let gone = jcode_sdk::Error::new(
+            ErrorKind::Harness(jcode_sdk::api::ErrorCode::UnknownSession),
+            "Remote working directory must exist and be a directory on the server: /work/old",
+        );
+        assert!(matches!(classify(gone), Failure::Fatal(m) if m == "This session's folder no longer exists on your computer: /work/old"));
+        assert!(matches!(
+            classify(jcode_sdk::Error::new(ErrorKind::Paired(PairedFailure::WrongOrigin), private)),
+            Failure::FatalUntilConnected(m) if m == private
+        ));
         assert_eq!(error_event(&ErrorKind::Timeout), "connection error timeout");
         for code in [jcode_sdk::api::ErrorCode::Internal, jcode_sdk::api::ErrorCode::UnknownSession] {
             assert_eq!(error_event(&ErrorKind::Harness(code)), "connection error harness");
@@ -948,6 +999,59 @@ mod tests {
                 .map(|r| r["session_id"].as_str().unwrap()).collect();
             assert_eq!(attached, if fail { vec!["source"] } else { vec!["source", "fork"] });
         }
+    }
+
+    /// A gateway that attaches and then drops the link whenever history is requested (a history
+    /// frame the transport refuses) must end in a visible failure, not an endless reconnect loop.
+    #[test]
+    fn a_link_that_dies_on_every_history_request_fails_visibly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = connections.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let s = s.unwrap();
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut w = s.try_clone().unwrap();
+                    for line in BufReader::new(s.try_clone().unwrap()).lines() {
+                        let Ok(line) = line else { return };
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let id = req["id"].as_u64();
+                        match req["req"].as_str().unwrap() {
+                            "hello" => reply(&mut w, id, json!({"ev":"hello_ok","version":API_VERSION_MAJOR,"server":"fake"})),
+                            "create_session" | "attach_session" => reply(&mut w, id, json!({"ev":"attached","session":{"session_id":"s1","status":"idle"}})),
+                            "get_history" => {
+                                let _ = s.shutdown(std::net::Shutdown::Both);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        let factory: TransportFactory =
+            Arc::new(move || Ok(Box::new(Tcp(TcpStream::connect(addr).unwrap())) as Box<dyn Transport>));
+        let mut cfg = Config::custom(factory);
+        cfg.base_backoff = Duration::from_millis(1);
+        let (_conn, rx) = Connection::start_with_channel(cfg, Some("s1".into()));
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let mut reason = None;
+        while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(ConnectionOutput::Phase(ConnectionPhase::Failed { reason: r })) => {
+                    reason = Some(r);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let reason = reason.expect("a link that never delivers history must fail, not reconnect forever");
+        assert!(reason.contains("could not be loaded"), "{reason}");
+        assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), MAX_CONNECTIONS_WITHOUT_HISTORY);
     }
 
     /// A suspended socket looks open but never answers. Foregrounding must

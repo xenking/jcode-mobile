@@ -159,6 +159,7 @@ fn safe_name(name: &str) -> Option<String> {
         "connection error unsupported transport",
         "connection error event buffer overflow",
         "connection error cancelled",
+        "connection error cloud not configured",
         "connection error cloud auth",
         "connection error cloud not entitled",
         "connection error host key mismatch",

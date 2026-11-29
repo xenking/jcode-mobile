@@ -101,3 +101,11 @@ never sent automatically. The computer needs a jcode that advertises `transcribe
 backend in `[dictation]` of its `config.toml` (a key for the selected backend, or `backend = "subscription"`
 with a signed-in Jcode account). Keys never leave the computer. Android asks for the microphone permission
 the first time. An older daemon, or a missing backend key, produces a plain message saying so.
+
+## Opening sessions
+
+- A session's whole history comes back as one message (about 19 MB for a 600-message session with big tool output). The paired client accepts messages up to 256 MiB and waits up to 5 minutes for a history reply (xenking/jcode `8252d68f5`, `edae83ad7`); before that, any session over 16 MiB dropped the connection on every open and the app reconnected forever behind a blank start screen.
+- While history is loading the session shows "Loading conversation…". A connection that drops three times before delivering history ends in "This conversation could not be loaded…" with tap-to-retry.
+- A session whose working folder has been deleted on the computer cannot be resumed (the daemon refuses with `unknown_session`). It is about one in five of recent sessions on a busy machine. The app now says so at once: "This session's folder no longer exists on your computer: <path>".
+- A daemon restart (or `tailscale serve` with no backend for a few seconds) is a transient failure once the link has worked; before the first success a wrong address stays fatal.
+- Not done: bounded history for phones. The daemon only sends a recent window to `jcode-desktop-*` clients (`history_base`); a mobile client gets everything, so a 20 MB session costs 20 MB and about 170 MB of app memory per open. Allowing `jcode-android`/`jcode-ios` clients the same window, or paging with `GetHistoryPage`, is the next improvement.

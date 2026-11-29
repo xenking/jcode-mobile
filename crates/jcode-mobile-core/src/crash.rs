@@ -125,6 +125,9 @@ pub fn upload_pending(path: &Path, account: Option<&Account>) -> Result<bool, St
     let build = field(&report, "build: ").unwrap_or_default();
     let os = field(&report, "os: ").unwrap_or_default();
     let base = account.map(|a| a.api_base.as_str()).unwrap_or(DEFAULT_API_BASE).trim_end_matches('/');
+    if base.is_empty() {
+        return Ok(false); // no account service configured: reports stay on the device
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .http_status_as_error(false)

@@ -399,6 +399,9 @@ pub struct SessionState {
     /// Server todo state (`GetTodoState`), the TUI's pinned card source.
     /// `None` on servers without the capability; the UI then replays tool calls.
     pub todo_state: Option<jcode_sdk::todo::TodoSnapshot>,
+    /// The server's history for this session has arrived (even if empty). Until then an
+    /// opened session has nothing to show, which must read as loading, not as a new chat.
+    pub history_loaded: bool,
     /// Questions and approvals the session waits on. Cleared when the tool
     /// call finishes or the turn ends; the daemon never answers for the user.
     pub pending_asks: Vec<PendingAsk>,
@@ -439,6 +442,7 @@ impl Default for SessionState {
             pending_interrupts: vec![],
             alerts: vec![],
             todo_state: None,
+            history_loaded: false,
             pending_asks: vec![],
             next_id: 1,
             history_len: 0,
@@ -619,6 +623,7 @@ impl SessionState {
             Attached { session, pending_ask_ids } => {
                 if self.session_id.as_deref() != Some(session.session_id.as_str()) {
                     self.todo_state = None;
+                    self.history_loaded = false;
                     self.pending_asks.clear();
                 }
                 if let Some(ids) = pending_ask_ids {
@@ -858,6 +863,7 @@ impl SessionState {
 
     fn apply_history(&mut self, session_id: String, messages: Vec<HistoryMessage>, images: Vec<jcode_sdk::api::RenderedImage>) {
         self.session_id = Some(session_id);
+        self.history_loaded = true;
         self.pending_interrupts.clear();
 
         // Keep trailing optimistic user messages the server has not seen yet,
@@ -1962,5 +1968,19 @@ mod tests {
         ev(&mut s, ask_event("ask-2", "c2", "question"));
         ev(&mut s, E::Attached { session, pending_ask_ids: Some(vec!["ask-2".into()]) });
         assert_eq!(s.pending_asks.iter().map(|a| a.request_id.as_str()).collect::<Vec<_>>(), ["ask-2"]);
+    }
+
+    #[test]
+    fn an_opened_session_is_loading_until_its_history_arrives() {
+        let mut s = SessionState::default();
+        assert!(!s.history_loaded);
+        let session: jcode_sdk::SessionInfo = serde_json::from_value(serde_json::json!({"session_id": sid(), "status": "idle"})).unwrap();
+        ev(&mut s, E::Attached { session: session.clone(), pending_ask_ids: None });
+        assert!(!s.history_loaded, "attach alone has no transcript yet");
+        ev(&mut s, E::History { session_id: sid(), images: vec![], messages: vec![] });
+        assert!(s.history_loaded, "an empty history is still a loaded one");
+        let other: jcode_sdk::SessionInfo = serde_json::from_value(serde_json::json!({"session_id": "other", "status": "idle"})).unwrap();
+        ev(&mut s, E::Attached { session: other, pending_ask_ids: None });
+        assert!(!s.history_loaded, "switching sessions starts loading again");
     }
 }

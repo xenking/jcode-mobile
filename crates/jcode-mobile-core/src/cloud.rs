@@ -158,9 +158,11 @@ pub fn reset_in_memory_cache_for_benchmark() {
     clear_warm_target();
 }
 
-pub use jcode_sdk::cloud::{
-    Account, CloudClient, DEFAULT_API_BASE, DeviceLogin, PushDevice, PushEnvironment, push_token_hex,
-};
+pub use jcode_sdk::cloud::{Account, CloudClient, DeviceLogin, PushDevice, PushEnvironment, push_token_hex};
+
+/// The fork has no hosted account service: an account base comes only from the account itself
+/// or `JCODE_API_BASE`, and empty means "not configured" (cloud calls fail without a request).
+pub const DEFAULT_API_BASE: &str = "";
 
 /// Kept for API stability: the browser sign-in handle.
 pub type DeviceStart = DeviceLogin;
@@ -1195,10 +1197,10 @@ mod tests {
             interval: 3,
             expires_in: 600,
         };
-        let direct = google_login_url(&start("https://jcode.sh/account?flow=AbC_def-0123456789xyz"));
+        let direct = google_login_url_at("https://api.example/v1", &start("https://account.example/account?flow=AbC_def-0123456789xyz"));
         assert_eq!(
             direct,
-            "https://api.jcode.sh/v1/browser/login/google/start?return=%2Faccount&flow=AbC_def-0123456789xyz"
+            "https://api.example/v1/browser/login/google/start?return=%2Faccount&flow=AbC_def-0123456789xyz"
         );
         assert!(!direct.contains("secret-device-code"));
         assert_eq!(

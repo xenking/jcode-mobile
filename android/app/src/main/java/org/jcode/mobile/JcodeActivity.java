@@ -22,6 +22,7 @@ public final class JcodeActivity extends NativeActivity {
     private boolean resumed;
     private static native void nativeConfigureDebugDemo(String mode);
     private static native void nativeConfigureDebugShareProbe(String directory);
+    private static native void nativeConfigureE2e(String directory);
     private static native void nativeWindowInsets(int left, int top, int right, int bottom,
             int imeLeft, int imeTop, int imeRight, int imeBottom);
 
@@ -60,6 +61,10 @@ public final class JcodeActivity extends NativeActivity {
         if (BuildConfig.DEBUG && getIntent() != null) {
             String demo = getIntent().getStringExtra("gpui_demo");
             if (demo != null) nativeConfigureDebugDemo(demo);
+            // Device tests: lets the driver read app state and send commands through files.
+            if (getIntent().getBooleanExtra("jcode_e2e", false) && getExternalFilesDir(null) != null) {
+                nativeConfigureE2e(getExternalFilesDir(null).getAbsolutePath());
+            }
             if ("todos".equals(demo) && getIntent().getBooleanExtra("gpui_share_probe", false)) {
                 nativeConfigureDebugShareProbe(getFilesDir().getAbsolutePath());
             }

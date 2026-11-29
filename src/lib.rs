@@ -144,6 +144,30 @@ pub(crate) fn android_debug_share_probe_path() -> Option<&'static std::path::Pat
     ANDROID_DEBUG_SHARE_PROBE.get().map(std::path::PathBuf::as_path)
 }
 
+#[cfg(all(target_os = "android", debug_assertions))]
+static ANDROID_E2E_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(all(target_os = "android", debug_assertions))]
+pub(crate) fn android_e2e_dir() -> Option<&'static std::path::Path> {
+    ANDROID_E2E_DIR.get().map(std::path::PathBuf::as_path)
+}
+
+/// Debug builds only: the device-test driver talks to the app through files in this directory
+/// (see `src/app/e2e.rs`). Java passes its own external files directory, and only when the
+/// launching intent asks for it.
+#[cfg(all(target_os = "android", debug_assertions))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_jcode_mobile_JcodeActivity_nativeConfigureE2e(
+    mut env: jni::JNIEnv,
+    _: jni::objects::JClass,
+    directory: jni::objects::JString,
+) {
+    if let Ok(directory) = env.get_string(&directory) {
+        let directory: String = directory.into();
+        let _ = ANDROID_E2E_DIR.set(std::path::PathBuf::from(directory));
+    }
+}
+
 pub(crate) fn android_debug_share_probe_enabled() -> bool {
     #[cfg(all(target_os = "android", debug_assertions))]
     { return android_debug_share_probe_path().is_some(); }

@@ -25,6 +25,8 @@ mod attachments;
 mod a11y;
 #[cfg(any(test, all(target_os = "android", debug_assertions)))]
 mod android_debug_probe;
+#[cfg(all(target_os = "android", debug_assertions))]
+mod e2e;
 use a11y::A11yExt as _;
 mod recent_dirs;
 mod default_dir;
@@ -536,6 +538,10 @@ impl MobileApp {
             app.install_deep_links(cx);
             app.start_debug_share_probe(path.to_path_buf(), cx);
         }
+        #[cfg(all(target_os = "android", debug_assertions))]
+        if let Some(dir) = crate::android_e2e_dir() {
+            app.start_e2e(dir.to_path_buf(), cx);
+        }
         // Dev hook: JCODE_MOBILE_DRAFT=text prefills the composer.
         if let Ok(draft) = std::env::var("JCODE_MOBILE_DRAFT") {
             app.composer.update(cx, |c, cx| c.set_text(draft, cx));
@@ -827,7 +833,7 @@ impl MobileApp {
         }
         self.session = SessionState::default();
         if !self.offline
-            && let Some(jcode_mobile_core::jcode_sdk::ApiEvent::Sessions { sessions }) =
+            && let Some(jcode_mobile_core::jcode_sdk::ApiEvent::Sessions { sessions, .. }) =
                 jcode_mobile_core::transcript_cache::load_session_list()
         {
             self.session.session_list = sessions;
@@ -2077,7 +2083,9 @@ impl MobileApp {
             // session_loop already fetches initial ListSessions on connect/attach.
             self.ensure_computer_stats(cx);
         }
-        let recent = if empty && !self.is_local_chat() { self.render_recent_dirs(t, cx) } else { None };
+        // An opened session whose history has not arrived is loading, not a new chat.
+        let loading = empty && self.session.phase == ConnectionPhase::Connected && !self.session.history_loaded && !self.is_local_chat();
+        let recent = if empty && !loading && !self.is_local_chat() { self.render_recent_dirs(t, cx) } else { None };
         self.suggestions_shown = recent.is_some();
         let body = if empty {
             // Desktop's fresh session: the question sits just above the composer,
@@ -2110,8 +2118,8 @@ impl MobileApp {
                         this.reconnect(cx);
                     })))
                 })
-                .child(label("What would you like to work on?", t.text, 20.).line_height(crate::system::fs(28.)))
-                .children(self.render_computer_stats(t))
+                .when(!loading, |d| d.child(label("What would you like to work on?", t.text, 20.).line_height(crate::system::fs(28.))))
+                .when(!loading, |d| d.children(self.render_computer_stats(t)))
                 .children(recent))
                 .into_any_element()
         } else {
@@ -2334,8 +2342,10 @@ impl MobileApp {
 
     fn connection_status_text_for(session: &SessionState) -> Option<String> {
         Some(match &session.phase {
-            ConnectionPhase::Connected | ConnectionPhase::Failed { .. } => return None,
-            ConnectionPhase::Connecting => "Connecting to Jcode Cloud…".to_string(),
+            ConnectionPhase::Failed { .. } => return None,
+            ConnectionPhase::Connected if session.history_loaded => return None,
+            ConnectionPhase::Connected => "Loading conversation…".to_string(),
+            ConnectionPhase::Connecting => "Connecting…".to_string(),
             ConnectionPhase::Provisioning { message } => message.clone(),
             ConnectionPhase::Reconnecting { attempt } => format!("Reconnecting ({attempt})…"),
             ConnectionPhase::Disconnected => "Disconnected".into(),

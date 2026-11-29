@@ -44,9 +44,9 @@ pub fn clear_session_list() {
 
 /// Save a SessionList event in the background. Non-SessionList events are ignored.
 pub fn store_session_list(event: &ApiEvent) {
-    let ApiEvent::Sessions { sessions } = event else { return };
+    let ApiEvent::Sessions { sessions, workers } = event else { return };
     let Some(path) = session_list_file() else { return };
-    let event = ApiEvent::Sessions { sessions: sessions.clone() };
+    let event = ApiEvent::Sessions { sessions: sessions.clone(), workers: workers.clone() };
     std::thread::spawn(move || {
         let Ok(bytes) = serde_json::to_vec(&event) else { return };
         let Some(dir) = path.parent() else { return };

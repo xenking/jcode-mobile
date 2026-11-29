@@ -18,7 +18,7 @@ fn every_connection_phase_has_explicit_status_and_bounded_phone_presentation(
             ),
             (
                 ConnectionPhase::Connecting,
-                Some("Connecting to Jcode Cloud…".to_string()),
+                Some("Connecting…".to_string()),
             ),
             (
                 ConnectionPhase::Provisioning {
@@ -36,7 +36,7 @@ fn every_connection_phase_has_explicit_status_and_bounded_phone_presentation(
                 ConnectionPhase::Reconnecting { attempt: 123 },
                 Some("Reconnecting (123)…".into()),
             ),
-            (ConnectionPhase::Connected, None),
+            (ConnectionPhase::Connected, Some("Loading conversation…".into())),
             (
                 ConnectionPhase::Failed {
                     reason: "Synthetic failure".into(),

@@ -42,6 +42,11 @@ pub(super) struct VoiceState {
     mic_gate: Option<MicGate>,
 }
 impl VoiceState {
+    #[cfg(all(target_os = "android", debug_assertions))]
+    pub(super) fn error_text(&self) -> Option<String> {
+        self.error.clone()
+    }
+
     /// Finished voice messages still transcribing in the background.
     pub fn sending(&self) -> bool {
         !self.segments.is_empty()

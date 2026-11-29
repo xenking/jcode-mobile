@@ -56,7 +56,7 @@ impl MobileApp {
         }
     }
 
-    fn ask_pick(&mut self, label: &str, multi: bool, cx: &mut Context<Self>) {
+    pub(super) fn ask_pick(&mut self, label: &str, multi: bool, cx: &mut Context<Self>) {
         let picked = &mut self.ask_draft.picked;
         if multi {
             match picked.iter().position(|p| p == label) {
@@ -73,6 +73,11 @@ impl MobileApp {
             haptics::play(Haptic::Light);
             cx.notify();
         }
+    }
+
+    #[cfg(all(target_os = "android", debug_assertions))]
+    pub(super) fn ask_decline(&mut self, cx: &mut Context<Self>) {
+        self.ask_answer(None, cx);
     }
 
     pub(super) fn render_ask_card(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
