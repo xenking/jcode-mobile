@@ -110,7 +110,7 @@ mod tests {
             assert!(app.auto_send.is_none());
             assert!(!app.drawer_open);
             assert!(app.is_local_chat());
-            assert!(!app.local_chat_ready(&app.session));
+            assert!(app.local_chat_cloud_failover(&app.session));
             assert_eq!(app.synced.selected.as_deref(), Some("local-work"));
             assert_eq!(app.composer.read(cx).text(), "reply from push");
             assert!(app.session.transcript.is_empty());
@@ -375,7 +375,7 @@ mod tests {
             assert_eq!(app.synced.selected.as_deref(), Some("local-11"));
             assert!(app.is_local_chat());
             assert!(!app.drawer_open);
-            assert!(!app.local_chat_ready(&app.session));
+            assert!(app.local_chat_cloud_failover(&app.session));
         });
     }
 
@@ -434,6 +434,37 @@ mod tests {
         other = account.clone();
         other.api_base = "https://other.test/v1".into();
         assert!(!same_account(Some(&other), &account));
+    }
+
+    #[test]
+    fn synced_session_display_title_and_meta_match_sidebar_format() {
+        let s: SyncedSession = serde_json::from_value(serde_json::json!({
+            "session_id": "session_fox_1764000000000_abcd",
+            "source": "local",
+            "host": "laptop",
+            "live": true,
+            "busy": false,
+            "transcript_bytes": 48_000
+        })).unwrap();
+        assert_eq!(s.display_title(), "Fox");
+        assert_eq!(
+            synced_session_meta(&s, 1_764_000_180_000).as_deref(),
+            Some("3m ago · 12.0k tok · laptop · Live")
+        );
+
+        let titled: SyncedSession = serde_json::from_value(serde_json::json!({
+            "session_id": "session_fox_1764000000000_abcd",
+            "title": "  Fix sidebar  ",
+            "source": "local",
+            "host": "desktop",
+            "live": true,
+            "busy": true
+        })).unwrap();
+        assert_eq!(titled.display_title(), "Fix sidebar");
+        assert_eq!(
+            synced_session_meta(&titled, 1_764_000_180_000).as_deref(),
+            Some("3m ago · desktop · Working")
+        );
     }
 }
 
@@ -633,6 +664,47 @@ impl MobileApp {
         .detach();
     }
 
+    /// Continue an offline local chat in the cloud directly from the chat composer.
+    pub(in crate::app) fn submit_local_chat_cloud_failover(
+        &mut self,
+        session: SyncedSession,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.offline || self.synced.submitting || self.synced.uncertain_submission {
+            return;
+        }
+        let Some(account) = self.account.clone() else {
+            return;
+        };
+        if self.local_transfer_in_flight(&session.session_id) {
+            return;
+        }
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.synced.submitting = true;
+        self.synced.submitted_draft = Some((session.session_id.clone(), text.clone()));
+        let generation = self.auth_generation;
+        haptics::play(Haptic::Light);
+        self.synced.error = None;
+        self.session.error_banner = None;
+        let request_account = account.clone();
+        let task = cx.background_spawn(async move {
+            mobile_sync::transfer(&request_account, &session, &text)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.complete_synced_transfer(&account, generation, result, cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn synced_request_current(&self, account: &Account, generation: u64) -> bool {
         generation == self.auth_generation && same_account(self.account.as_ref(), account)
     }
@@ -685,11 +757,18 @@ impl MobileApp {
         let submitted_draft = self.synced.submitted_draft.take();
         match result {
             Ok(command) => {
-                if submitted_draft.as_ref().is_some_and(|(source, text)| {
-                    self.synced.selected.as_ref() == Some(source)
+                if let Some((source, text)) = submitted_draft.as_ref() {
+                    if self.synced.selected.as_deref() == Some(source.as_str())
                         && self.transfer_input.read(cx).text() == *text
-                }) {
-                    self.transfer_input.update(cx, |input, cx| input.set_text("", cx));
+                    {
+                        self.transfer_input.update(cx, |input, cx| input.set_text("", cx));
+                    }
+                    if self.session.session_id.as_deref() == Some(source.as_str())
+                        && self.composer.read(cx).text().trim() == text.trim()
+                    {
+                        self.composer.update(cx, |input, cx| input.set_text("", cx));
+                        self.feel_sent();
+                    }
                 }
                 self.synced.commands.insert(0, command.clone());
                 self.poll_transfer(command, account.clone(), cx);
@@ -751,9 +830,9 @@ impl MobileApp {
             Ok(Some(destination)) => {
                 self.synced.polling = None;
                 self.synced.error = None;
-                if self.drawer_open && self.synced.selected.as_deref() == Some(source)
-                    && self.session.session_id.as_deref() == Some(source)
-                {
+                let active_source = self.session.session_id.as_deref() == Some(source)
+                    && (!self.drawer_open || self.synced.selected.as_deref() == Some(source));
+                if active_source {
                     self.synced.selected = None;
                     self.screen = Screen::Chat;
                     self.drawer_open_session(destination, cx);
@@ -841,6 +920,13 @@ impl MobileApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let query = self.drawer_search.read(cx).text().trim().to_lowercase();
+        let current = self.session.session_id.as_deref();
+        let open: Vec<&str> = self
+            .parked
+            .iter()
+            .filter_map(|p| p.session.session_id.as_deref())
+            .collect();
+        let now_ms = super::sidebar::now_ms();
         let mut section = div().flex_none().flex().flex_col();
         section = section.child(super::sidebar::section_label(
             "Synced from your computers",
@@ -896,11 +982,14 @@ impl MobileApp {
             .iter()
             .filter(|s| {
                 query.is_empty()
-                    || s.label().to_lowercase().contains(&query)
+                    || s.display_title().to_lowercase().contains(&query)
                     || s.session_id.to_lowercase().contains(&query)
                     || s.host
                         .as_deref()
                         .is_some_and(|h| h.to_lowercase().contains(&query))
+                    || s.cwd
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&query))
             })
             .collect();
         // Search includes every local session, including those not yet revealed.
@@ -912,6 +1001,13 @@ impl MobileApp {
         for session in matching.iter().take(limit) {
             let sid = session.session_id.clone();
             let selected = self.synced.selected.as_ref() == Some(&sid) && !session.can_message();
+            let is_active = current == Some(sid.as_str());
+            let is_open = is_active || open.contains(&sid.as_str());
+            let working = session.can_message() && session.busy;
+            let live = is_open || working || session.can_message();
+            let row_selected = is_active || selected;
+            let meta = synced_session_meta(session, now_ms);
+            let todo_dots = self.session_todo_dots(&sid);
             let latest = self
                 .synced
                 .commands
@@ -935,7 +1031,7 @@ impl MobileApp {
                 .justify_center()
                 .gap(px(1.))
                 .rounded(px(10.))
-                .bg(if selected { t.surface } else { t.raised })
+                .bg(if row_selected { t.surface } else { t.raised })
                 .active(|el| el.bg(t.surface))
                 .cursor_pointer()
                 .px(px(10.))
@@ -959,25 +1055,41 @@ impl MobileApp {
                 }))
                 .child(
                     div()
-                        .pl(px(12.))
+                        .w_full()
                         .min_w_0()
-                        .truncate()
-                        .text_size(crate::system::fs(13.))
-                        .line_height(relative(1.2))
-                        .text_color(if selected { t.text_strong } else { t.text })
-                        .child(format!("{}{}", session.label(), if session.can_message() { if session.busy { " · Working on computer" } else { " · Live on computer" } } else { "" })),
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(super::sidebar::session_status_indicator(
+                            working,
+                            is_open || session.can_message(),
+                            &self.sidebar_orb,
+                            t,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(crate::system::fs(13.))
+                                .line_height(relative(1.2))
+                                .text_color(if live || row_selected { t.text_strong } else { t.text })
+                                .child(session.display_title()),
+                        ),
                 )
                 .child(
                     div()
                         .pl(px(12.))
-                        .truncate()
+                        .flex()
+                        .gap(px(6.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_size(crate::system::fs(10.5))
                         .line_height(relative(1.15))
                         .text_color(t.text_muted)
-                        .child(format!(
-                            "Local · {}",
-                            session.host.as_deref().unwrap_or("computer")
-                        )),
+                        .when_some(meta, |d, m| d.child(m))
+                        .when_some(todo_dots, |d, dots| d.child(div().flex_1()).child(dots)),
                 );
             // Keep the list dense. Selecting a continuation reveals its preview.
             if let Some(preview) = session.last_message_preview.as_ref().filter(|_| selected) {
@@ -1092,4 +1204,30 @@ impl MobileApp {
         }
         section
     }
+}
+
+/// Match `sidebar::session_meta`: "3m ago · 12k tok · laptop · Live".
+fn synced_session_meta(session: &SyncedSession, now_ms: u64) -> Option<String> {
+    let activity = session
+        .updated_at_ms
+        .filter(|ms| *ms > 0)
+        .map(|ms| ms as u64)
+        .or_else(|| super::sidebar::created_ms(&session.session_id));
+    let when = activity.map(|ms| super::sidebar::time_ago(ms, now_ms));
+    let tokens = session
+        .transcript_bytes
+        .filter(|b| *b > 0)
+        .map(|b| super::sidebar::estimated_tokens(b / 4));
+    let host = session
+        .host
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some("computer".into()));
+    let state = session
+        .can_message()
+        .then(|| if session.busy { "Working" } else { "Live" }.to_string());
+    let parts: Vec<String> = [when, tokens, host, state].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }

@@ -21,6 +21,10 @@ const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 // A spare is speculative, not a user-visible cold startup. Do not let an
 // abandoned refill keep an evicted master alive for the cold-start allowance.
 const SPARE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tighter liveness probe budget for foreground revalidation. Real iOS
+/// `master_revalidated` p95/max is ~256ms, while dead sockets after iOS
+/// background suspension previously blocked for the full 2s spare budget.
+const REVALIDATE_TIMEOUT: Duration = Duration::from_millis(800);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_COMMAND: &str = "PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$PATH\"; export PATH; exec jcode --no-update api --stdio";
 
@@ -112,6 +116,8 @@ type PreparedApiClient = (JcodeClient, ChannelShutdown);
 struct PreparedState {
     spare: Option<(Instant, JcodeClient, ChannelShutdown)>,
     filling: bool,
+    refill_worker_active: bool,
+    waiter: Option<mpsc::Sender<Result<JcodeClient>>>,
 }
 
 const SPARE_MAX_AGE: Duration = Duration::from_secs(30);
@@ -145,7 +151,19 @@ impl PreparedSsh {
     /// The budget applies only when no usable prepared channel is available.
     /// Timing out a channel does not imply that the shared master is dead.
     pub(crate) fn open_client_timeout(&self, timeout: Duration) -> Result<JcodeClient> {
-        let spare = self.0.state.lock().unwrap().spare.take();
+        let started = Instant::now();
+        let (spare, in_flight) = {
+            let mut state = self.0.state.lock().unwrap();
+            let spare = state.spare.take();
+            let in_flight = if spare.is_none() && state.refill_worker_active && state.waiter.is_none() {
+                let (tx, rx) = mpsc::channel();
+                state.waiter = Some(tx);
+                Some(rx)
+            } else {
+                None
+            };
+            (spare, in_flight)
+        };
         let client = match spare {
             Some((created, client, _))
                 if created.elapsed() < SPARE_MAX_AGE
@@ -154,7 +172,23 @@ impl PreparedSsh {
             {
                 Ok(client)
             }
-            _ => self.0.ssh.open_client_timeout(timeout),
+            _ => {
+                let adopted = in_flight.and_then(|rx| {
+                    match rx.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+                        Ok(Ok(client)) if !client.is_closed() && !self.0.ssh.is_closed() => {
+                            Some(Ok(client))
+                        }
+                        _ => None,
+                    }
+                });
+                match adopted {
+                    Some(res) => res,
+                    None => self
+                        .0
+                        .ssh
+                        .open_client_timeout(timeout.saturating_sub(started.elapsed())),
+                }
+            }
         }?;
         self.refill();
         Ok(client)
@@ -187,7 +221,7 @@ impl PreparedSsh {
                     shutdown();
                     Err(failed("Could not start SSH liveness probe"))
                 } else {
-                    match result.recv_timeout(SPARE_OPEN_TIMEOUT.saturating_sub(started.elapsed())) {
+                    match result.recv_timeout(REVALIDATE_TIMEOUT.saturating_sub(started.elapsed())) {
                         Ok(result) => result,
                         Err(_) => {
                             shutdown();
@@ -196,7 +230,7 @@ impl PreparedSsh {
                     }
                 }
             }
-            _ => self.0.ssh.open_prepared_client_timeout(SPARE_OPEN_TIMEOUT),
+            _ => self.0.ssh.open_prepared_client_timeout(REVALIDATE_TIMEOUT),
         };
         match result {
             Ok((client, shutdown)) => {
@@ -224,6 +258,7 @@ impl PreparedSsh {
                 return;
             }
             state.filling = true;
+            state.refill_worker_active = true;
         }
         // Do not retain the cache owner in the worker. Sign-out or cache
         // eviction drops the spare immediately and discards late refills.
@@ -234,15 +269,42 @@ impl PreparedSsh {
             .spawn(move || {
                 let client = ssh.open_prepared_client_timeout(SPARE_OPEN_TIMEOUT);
                 if let Some(owner) = owner.upgrade() {
-                    let mut state = owner.state.lock().unwrap();
-                    state.filling = false;
-                    if let Ok((client, shutdown)) = client {
-                        state.spare = Some((Instant::now(), client, shutdown));
+                    let waiter = {
+                        let mut state = owner.state.lock().unwrap();
+                        state.filling = false;
+                        state.refill_worker_active = false;
+                        if let Some(waiter) = state.waiter.take() {
+                            Some(waiter)
+                        } else {
+                            if let Ok((client, shutdown)) = client {
+                                state.spare = Some((Instant::now(), client, shutdown));
+                            }
+                            return;
+                        }
+                    };
+                    if let Some(waiter) = waiter {
+                        match client {
+                            Ok((client, shutdown)) => {
+                                if let Err(mpsc::SendError(Ok(client))) = waiter.send(Ok(client)) {
+                                    let mut state = owner.state.lock().unwrap();
+                                    if state.spare.is_none() {
+                                        state.spare = Some((Instant::now(), client, shutdown));
+                                    } else {
+                                        shutdown();
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = waiter.send(Err(e));
+                            }
+                        }
                     }
                 }
             });
         if spawn.is_err() {
-            self.0.state.lock().unwrap().filling = false;
+            let mut state = self.0.state.lock().unwrap();
+            state.filling = false;
+            state.refill_worker_active = false;
         }
     }
 }
@@ -1276,8 +1338,8 @@ mod tests {
         server.counts.withhold_pings.store(true, Ordering::Release);
         let started = Instant::now();
         assert!(!prepared.revalidate());
-        assert!(started.elapsed() >= SPARE_OPEN_TIMEOUT);
-        assert!(started.elapsed() < SPARE_OPEN_TIMEOUT + Duration::from_secs(1));
+        assert!(started.elapsed() >= REVALIDATE_TIMEOUT);
+        assert!(started.elapsed() < REVALIDATE_TIMEOUT + Duration::from_secs(1));
         assert!(prepared.0.state.lock().unwrap().spare.is_none());
         wait_until(|| server.counts.closes.load(Ordering::Relaxed) == 1);
         assert!(!prepared.is_closed());

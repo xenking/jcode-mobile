@@ -9,12 +9,55 @@ use std::path::PathBuf;
 
 const KEEP: usize = 40;
 
-fn dir() -> Option<PathBuf> {
+fn base_dir() -> Option<PathBuf> {
     #[cfg(target_os = "ios")]
     let base = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Caches"));
     #[cfg(not(target_os = "ios"))]
     let base = dirs::cache_dir().map(|d| d.join("jcode-mobile"));
-    Some(base?.join("transcripts"))
+    base
+}
+
+fn dir() -> Option<PathBuf> {
+    Some(base_dir()?.join("transcripts"))
+}
+
+fn session_list_file() -> Option<PathBuf> {
+    Some(base_dir()?.join("session-list.json"))
+}
+
+/// The cached SessionList event for instant home-screen recent sessions & dirs.
+pub fn load_session_list() -> Option<ApiEvent> {
+    let started = std::time::Instant::now();
+    let bytes = std::fs::read(session_list_file()?).ok()?;
+    let event: ApiEvent = serde_json::from_slice(&bytes).ok()?;
+    let ApiEvent::Sessions { .. } = &event else { return None };
+    crate::timing::stage("session list cache load", started.elapsed());
+    Some(event)
+}
+
+/// Remove the cached SessionList (e.g. on sign-out).
+pub fn clear_session_list() {
+    if let Some(path) = session_list_file() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Save a SessionList event in the background. Non-SessionList events are ignored.
+pub fn store_session_list(event: &ApiEvent) {
+    let ApiEvent::Sessions { sessions } = event else { return };
+    let Some(path) = session_list_file() else { return };
+    let event = ApiEvent::Sessions { sessions: sessions.clone() };
+    std::thread::spawn(move || {
+        let Ok(bytes) = serde_json::to_vec(&event) else { return };
+        let Some(dir) = path.parent() else { return };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    });
 }
 
 fn file(session_id: &str) -> Option<PathBuf> {

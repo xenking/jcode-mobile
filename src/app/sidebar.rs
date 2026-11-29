@@ -447,6 +447,7 @@ impl MobileApp {
             let sid = s.session_id.clone();
             let meta = session_meta(s, now_ms, agents.get(&s.session_id).copied().unwrap_or(0));
             let edits = s.edit_stats.as_ref().filter(|e| e.added + e.removed > 0).cloned();
+            let todo_dots = self.session_todo_dots(&s.session_id);
             div()
                 .id(gpui::SharedString::from(format!("drawer-session-{}", s.session_id)))
                 .debug_selector({ let sid = s.session_id.clone(); move || format!("drawer-session-{sid}") })
@@ -471,17 +472,7 @@ impl MobileApp {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(
-                            // Desktop's open mark: a dot for sessions in a tab,
-                            // accent while a turn runs.
-                            div().flex_none().size(px(6.)).rounded_full().bg(if working {
-                                t.accent
-                            } else if is_open {
-                                t.text_secondary
-                            } else {
-                                with_alpha(t.text_muted, 0.)
-                            }),
-                        )
+                        .child(session_status_indicator(working, is_open, &self.sidebar_orb, t))
                         .child(
                             div()
                                 .flex_1()
@@ -507,7 +498,8 @@ impl MobileApp {
                         .when_some(edits, |d, e| {
                             d.child(div().text_color(t.ok).child(format!("+{}", e.added)))
                                 .child(div().text_color(t.error).child(format!("−{}", e.removed)))
-                        }),
+                        })
+                        .when_some(todo_dots, |d, dots| d.child(div().flex_1()).child(dots)),
                 )
                 .into_any_element()
         };
@@ -618,6 +610,61 @@ impl MobileApp {
             .when(!rest.is_empty(), |d| d.child(directories))
     }
 
+    /// Compact todo status dots for any loaded session (active or parked tab).
+    pub(super) fn session_todo_dots(&self, session_id: &str) -> Option<AnyElement> {
+        use jcode_mobile_core::todos::{self, Mark};
+        let state = std::iter::once(&self.session)
+            .chain(self.parked.iter().map(|p| &p.session))
+            .find(|s| s.session_id.as_deref() == Some(session_id))?;
+        let fallback;
+        let snapshot = match &state.todo_state {
+            Some(s) => s,
+            None => {
+                fallback = todos::from_transcript(&state.transcript);
+                &fallback
+            }
+        };
+        let board = todos::board(snapshot);
+        if board.is_empty() {
+            return None;
+        }
+        let c = |r: u8, g: u8, b: u8| -> gpui::Hsla {
+            gpui::Rgba {
+                r: r as f32 / 255.,
+                g: g as f32 / 255.,
+                b: b as f32 / 255.,
+                a: 1.,
+            }
+            .into()
+        };
+        let pips = board.items().take(8).map(|item| {
+            let (glyph, color) = match todos::mark(item) {
+                Mark::Done => ("●", c(100, 180, 100)),
+                Mark::Cancelled => ("✗", c(190, 105, 115)),
+                Mark::SelfActive => ("●", c(255, 200, 100)),
+                Mark::Active => ("●", c(110, 160, 245)),
+                Mark::Blocked => ("⊘", c(225, 165, 90)),
+                Mark::CompletelyBlocked => ("✋", c(225, 165, 90)),
+                Mark::Open => ("○", c(90, 90, 105)),
+            };
+            div()
+                .flex_none()
+                .text_size(crate::system::fs(9.5))
+                .line_height(relative(1.1))
+                .text_color(color)
+                .child(glyph)
+        });
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(1.))
+                .children(pips)
+                .into_any_element(),
+        )
+    }
+
     /// Compact desktop-style account pill. The entire 44pt row opens settings.
     pub(super) fn render_account_footer(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let email = self.account.as_ref().and_then(|a| a.email.clone()).unwrap_or_else(|| "Not signed in".into());
@@ -669,8 +716,37 @@ impl MobileApp {
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+pub(super) fn session_status_indicator(
+    working: bool,
+    open: bool,
+    orb: &gpui::Entity<gpui_thinking_orbs::ThinkingOrb>,
+    t: &Theme,
+) -> AnyElement {
+    if working {
+        div()
+            .flex_none()
+            .size(px(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(orb.clone())
+            .into_any_element()
+    } else {
+        div()
+            .flex_none()
+            .size(px(6.))
+            .rounded_full()
+            .bg(if open {
+                t.text_secondary
+            } else {
+                with_alpha(t.text_muted, 0.)
+            })
+            .into_any_element()
+    }
 }
 
 pub(super) fn section_label(text: &'static str, t: &Theme) -> impl IntoElement {
@@ -759,7 +835,7 @@ pub(super) fn created_ms(session_id: &str) -> Option<u64> {
         .find(|v| (1_000_000_000_000..10_000_000_000_000).contains(v))
 }
 
-fn time_ago(created_ms: u64, now_ms: u64) -> String {
+pub(super) fn time_ago(created_ms: u64, now_ms: u64) -> String {
     let seconds = now_ms.saturating_sub(created_ms) / 1_000;
     let minutes = seconds / 60;
     let hours = minutes / 60;
@@ -774,7 +850,7 @@ fn time_ago(created_ms: u64, now_ms: u64) -> String {
     }
 }
 
-fn estimated_tokens(tokens: u64) -> String {
+pub(super) fn estimated_tokens(tokens: u64) -> String {
     match tokens {
         t if t < 1_000 => format!("{t} tok"),
         t if t < 100_000 => format!("{:.1}k tok", t as f64 / 1_000.),

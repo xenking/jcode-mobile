@@ -220,9 +220,10 @@ pub struct MobileApp {
     disable_transcript_coalescing: bool,
     #[cfg(test)]
     rendered_transcript_rows: usize,
-    /// Desktop's thinking orbs: transcript activity, and connection/sign-in status.
+    /// Desktop's thinking orbs: transcript activity, connection/sign-in status, and working sidebar rows.
     activity_orb: Entity<gpui_thinking_orbs::ThinkingOrb>,
     status_orb: Entity<gpui_thinking_orbs::ThinkingOrb>,
+    sidebar_orb: Entity<gpui_thinking_orbs::ThinkingOrb>,
     /// Dev hook (JCODE_MOBILE_SEND): message sent once connected.
     auto_send: Option<String>,
     #[cfg(any(test, all(target_os = "android", debug_assertions)))]
@@ -495,6 +496,7 @@ impl MobileApp {
             rendered_transcript_rows: 0,
             activity_orb: cx.new(|_| inline_orb()),
             status_orb: cx.new(|_| inline_orb()),
+            sidebar_orb: cx.new(|_| inline_orb().state(gpui_thinking_orbs::OrbState::Working)),
             auto_send: (!offline).then(|| std::env::var("JCODE_MOBILE_SEND").ok()).flatten(),
             #[cfg(any(test, all(target_os = "android", debug_assertions)))]
             debug_share_probe: Default::default(),
@@ -807,7 +809,10 @@ impl MobileApp {
             // A completed login can replace an account without going through
             // sign-out. Never clear the newly persisted credentials here.
             self.unregister_push(cx);
-            if !self.offline { ios_system::forget_index(); }
+            if !self.offline {
+                ios_system::forget_index();
+                jcode_mobile_core::transcript_cache::clear_session_list();
+            }
             self.discard_account_workspace(cx);
         }
         self.focus_code = false;
@@ -821,6 +826,12 @@ impl MobileApp {
             c.stop();
         }
         self.session = SessionState::default();
+        if !self.offline
+            && let Some(jcode_mobile_core::jcode_sdk::ApiEvent::Sessions { sessions }) =
+                jcode_mobile_core::transcript_cache::load_session_list()
+        {
+            self.session.session_list = sessions;
+        }
         self.account = Some(account);
         self.account_profile_requested = false;
         self.synced = Default::default();
@@ -1291,6 +1302,7 @@ impl MobileApp {
         self.unregister_push(cx);
         if !self.offline {
             self.store.clear();
+            jcode_mobile_core::transcript_cache::clear_session_list();
         }
         self.account = None;
         self.login_token = None;
@@ -2062,7 +2074,7 @@ impl MobileApp {
         }
         let empty = entries.is_empty() && self.session.notices.is_empty() && !self.session.is_reasoning;
         if empty && self.session.phase == ConnectionPhase::Connected && !self.is_local_chat() {
-            self.ensure_recent_dirs();
+            // session_loop already fetches initial ListSessions on connect/attach.
             self.ensure_computer_stats(cx);
         }
         let recent = if empty && !self.is_local_chat() { self.render_recent_dirs(t, cx) } else { None };
@@ -2574,9 +2586,17 @@ impl MobileApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let local = self.session_is_local_chat(session);
+        let cloud_failover = local && self.local_chat_cloud_failover(session);
+        let moving_to_cloud = local
+            && session
+                .session_id
+                .as_deref()
+                .is_some_and(|id| self.local_transfer_in_flight(id));
         let processing = session.is_processing;
-        let ready = session.phase == ConnectionPhase::Connected && session.session_id.is_some()
-            && (!local || self.local_chat_ready(session));
+        let ready = session.session_id.is_some()
+            && ((session.phase == ConnectionPhase::Connected
+                && (!local || self.local_chat_ready(session)))
+                || (cloud_failover && !self.offline && self.local_chat_ready(session)));
         let has_text = !composer.read(cx).text().trim().is_empty() || !pending.is_empty();
         let focused = !preview && composer.read(cx).is_focused(window);
         // A six-line draft must not grow through the software keyboard on
@@ -2647,7 +2667,9 @@ impl MobileApp {
             } else { self.voice.status() }, |d, status| d.child(label(status, t.text_muted, 10.5)
                 .debug_selector(|| "voice-status".into()).px(px(8.))))
             .when(!ready, |d| d.child(label(
-                if local && compact {
+                if moving_to_cloud {
+                    "Moving session to cloud…"
+                } else if local && compact {
                     "Waiting for your computer"
                 } else if local {
                     "Waiting for your computer or message delivery. Your draft stays here."
@@ -2712,12 +2734,24 @@ impl MobileApp {
                             .into_any_element()
                     } else {
                         round_button("send", if ready { "↑" } else { "…" }, t.text_strong, ready && has_text, t)
-                            .a11y_button(if !ready { "Waiting for connection" } else if local { "Send to computer" } else if processing { "Queue follow-up" } else { "Send message" })
+                            .a11y_button(if !ready { "Waiting for connection" } else if cloud_failover { "Continue in cloud" } else if local { "Send to computer" } else if processing { "Queue follow-up" } else { "Send message" })
                             .when(ready && has_text, |d| d.on_click(cx.listener(|this, _, _, cx| this.send_draft(cx))))
                             .into_any_element()
                     }),
             )
-            .when(local, |d| d.child(label(if compact { "On your computer" } else { "On your computer · Messages run there, not in cloud" }, t.text_muted, 10.5)
+            .when(local, |d| d.child(label(
+                if moving_to_cloud {
+                    "Moving session to cloud…"
+                } else if cloud_failover {
+                    if compact { "Offline · Sends in cloud" } else { "Computer is offline · Sending continues in cloud" }
+                } else if compact {
+                    "On your computer"
+                } else {
+                    "On your computer · Messages run there, not in cloud"
+                },
+                t.text_muted,
+                10.5,
+            )
                 .debug_selector(|| "local-chat-location".into()).px(px(8.))))
             .when(!preview && local && self.local_delivery_uncertain(session), |d| d.child(
                 outline_button("local-delivery-checked", "I checked the computer. Allow another message", true, t)
