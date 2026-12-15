@@ -34,6 +34,7 @@ fn delayed_history(
             };
             let gate = gate.clone();
             workers.push(std::thread::spawn(move || {
+                socket.set_nonblocking(false).unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 let mut bytes = Vec::new();
                 while !bytes.ends_with(b"\r\n\r\n") {

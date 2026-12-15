@@ -34,6 +34,7 @@ ART="$HERE/artifacts"; mkdir -p "$ART"
 WORK="$(mktemp -d /tmp/jcode-e2e.XXXXXX)"; chmod 700 "$WORK"
 SOCKET="$WORK/d.sock"
 export JCODE_HOME="$WORK/home" TMPDIR="$WORK/tmp" JCODE_TEST_SESSION=1 JCODE_API_KEY=stub-key JCODE_API_BASE="http://127.0.0.1:$PROVIDER_PORT/v1"
+export JCODE_GATEWAY_ENABLED=1  # A custom-socket daemon opts in explicitly.
 mkdir -m 700 -p "$JCODE_HOME" "$TMPDIR"
 EMU_PID=""; PIDS=()
 cleanup() {

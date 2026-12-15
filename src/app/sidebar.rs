@@ -4,6 +4,7 @@
 //! age, size, edit, and agent metrics). Primary actions (new session, account)
 //! sit at the bottom in the thumb zone. Drag it left to close.
 
+use crate::ink_border::InkBorder;
 use gpui::{AnyElement, Context, Window, div, prelude::*, px, relative};
 use jcode_mobile_core::Request;
 use super::a11y::A11yExt as _;
@@ -23,6 +24,11 @@ const TAB_ROW_MIN: f32 = 32.;
 const GROUP_ROW_MIN: f32 = 28.;
 /// Drag-to-close travel (share of drawer width) that commits the close.
 const CLOSE_SHARE: f32 = 0.3;
+/// Share of the screen, from the left edge, where a rightward pan pulls the
+/// drawer open. Pans starting in the remaining 70% page between tabs.
+pub(super) const PULL_ZONE_SHARE: f32 = 0.3;
+/// Pull-to-open travel (share of drawer width) that commits the open.
+const OPEN_SHARE: f32 = 0.25;
 
 #[derive(Default)]
 pub(super) enum DirectorySelection {
@@ -33,7 +39,7 @@ pub(super) enum DirectorySelection {
 }
 
 impl DirectorySelection {
-    fn expanded(&self, dir: &Option<String>, first: bool) -> bool {
+    pub(super) fn expanded(&self, dir: &Option<String>, first: bool) -> bool {
         match self {
             Self::Automatic => first,
             Self::Expanded(selected) => selected == dir,
@@ -42,17 +48,161 @@ impl DirectorySelection {
     }
 }
 
+pub(super) fn directory_header(
+    header_selector: String,
+    expanded: bool,
+    name: String,
+    parent: Option<String>,
+    icon: &'static str,
+    t: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(gpui::SharedString::from(header_selector.clone()))
+        .debug_selector(move || header_selector.clone())
+        .a11y_button(if expanded {
+            "Collapse directory"
+        } else {
+            "Expand directory"
+        })
+        .flex_none()
+        .h(px(GROUP_ROW_MIN))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .pl(px(14.))
+        .pt(px(3.))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .cursor_pointer()
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(t.text_muted)
+                .child(if expanded { "⌄" } else { "›" }),
+        )
+        .child(crate::ink_border::ink_icon(icon, 13., 8., t.text_muted))
+        .child(
+            div()
+                .flex_none()
+                .text_size(crate::system::fs(12.))
+                .text_color(t.text_secondary)
+                .child(name),
+        )
+        .when_some(parent, |d, parent| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(crate::system::fs(11.))
+                    .text_color(t.text_muted)
+                    .child(parent),
+            )
+        })
+        .child(div().flex_1())
+}
+
 impl MobileApp {
     pub(super) fn open_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
+        self.show_drawer(cx);
+    }
+
+    fn show_drawer(&mut self, cx: &mut Context<Self>) {
         if !self.drawer_open {
             crate::haptics::play(crate::haptics::Haptic::Light);
         }
-        window.blur(cx);
         self.drawer_open = true;
         self.drawer_last = std::time::Instant::now();
         self.send(|id| Request::ListSessions { id });
         self.refresh_synced_sessions(cx);
         cx.notify();
+    }
+
+    fn drawer_width(&self) -> f32 {
+        let screen = self.screen_span().map_or_else(|| self.content_width(), |(_, w)| w);
+        (screen * WIDTH_SHARE).min(MAX_WIDTH).max(1.)
+    }
+
+    /// Whether a rightward pan at window `at` belongs to the drawer: phone
+    /// layout, drawer closed, and the pan began in the left zone.
+    pub(super) fn pull_opens_drawer(&self, at: gpui::Point<gpui::Pixels>) -> bool {
+        let (left, width) = self.screen_span().unwrap_or((0., self.content_width()));
+        let docked = width >= super::ios_system::WIDE_MIN && self.account.is_some();
+        let origin = f32::from(self.pan_origin.unwrap_or(at).x);
+        self.screen == Screen::Chat
+            && !docked
+            && !self.drawer_open
+            && in_pull_zone(origin - left, width)
+    }
+
+    pub(super) fn begin_drawer_pull(&mut self, travel: f32, ended: bool, cx: &mut Context<Self>) {
+        self.drawer_pull = Some(travel.clamp(0., self.drawer_width()));
+        self.drawer_pull_last = Some(std::time::Instant::now());
+        self.drawer_last = std::time::Instant::now();
+        if ended {
+            self.end_drawer_pull(cx);
+        }
+        cx.notify();
+    }
+
+    /// Finger-follow for a pull-to-open that `panel_wheel` handed over.
+    pub(super) fn drawer_pull_wheel(&mut self, ev: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) {
+        let Some(pull) = self.drawer_pull else { return };
+        if ev.touch_phase == gpui::TouchPhase::Cancelled {
+            self.cancel_drawer_pull(cx);
+            return;
+        }
+        let ended = ev.touch_phase == gpui::TouchPhase::Ended;
+        // Momentum after the lift never moves the drawer: the release decided.
+        if ended || !self.swipe.coasting() {
+            let dx = f32::from(ev.delta.pixel_delta(px(20.)).x);
+            self.drawer_pull = Some((pull + dx).clamp(0., self.drawer_width()));
+            self.drawer_pull_last = Some(std::time::Instant::now());
+        }
+        if ended {
+            self.end_drawer_pull(cx);
+        }
+        cx.notify();
+    }
+
+    /// Release of a pull-to-open: past the threshold opens, else slides back.
+    pub(super) fn end_drawer_pull(&mut self, cx: &mut Context<Self>) {
+        let Some(pull) = self.drawer_pull.take() else { return };
+        self.drawer_pull_last = None;
+        self.pan_origin = None;
+        let width = self.drawer_width();
+        // Continue the slide from where the finger left it.
+        self.drawer_t = (self.drawer_t + pull / width).clamp(0., 1.);
+        self.drawer_last = std::time::Instant::now();
+        if should_open_drawer(pull, width) {
+            // No window here: drop keyboard focus on the next frame instead.
+            self.blur_on_render = true;
+            self.show_drawer(cx);
+        }
+        cx.notify();
+    }
+
+    /// Abandon a pull without opening. The drawer eases back from where it was.
+    pub(super) fn cancel_drawer_pull(&mut self, cx: &mut Context<Self>) {
+        let Some(pull) = self.drawer_pull.take() else { return };
+        self.drawer_pull_last = None;
+        self.pan_origin = None;
+        self.drawer_t = (self.drawer_t + pull / self.drawer_width()).clamp(0., 1.);
+        self.drawer_last = std::time::Instant::now();
+        cx.notify();
+    }
+
+    /// Trackpads without touch phases: a pause ends the pull.
+    pub(super) fn settle_idle_drawer_pull(&mut self, now: std::time::Instant, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drawer_pull.is_none() || self.swipe.finger_down() {
+            return;
+        }
+        if self.drawer_pull_last.is_some_and(|e| now.duration_since(e) > crate::swipe::IDLE_END) {
+            self.end_drawer_pull(cx);
+        } else {
+            window.request_animation_frame();
+        }
     }
 
     pub(super) fn close_drawer(&mut self, cx: &mut Context<Self>) {
@@ -111,7 +261,7 @@ impl MobileApp {
     /// The drawer and its scrim, laid over `content`. Nothing when fully closed.
     pub(super) fn render_drawer(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.drawer_progress(window);
-        if p <= 0. {
+        if p <= 0. && self.drawer_pull.is_none_or(|pull| pull <= 0.) {
             return None;
         }
         let screen_w = self.device.map_or_else(|| f32::from(window.viewport_size().width), |(w, _)| w);
@@ -127,7 +277,8 @@ impl MobileApp {
             }
         }
         let drag = self.drawer_drag.clamp(-width, 0.);
-        let p = (p + drag / width).clamp(0., 1.);
+        let pull = self.drawer_pull.unwrap_or(0.).clamp(0., width);
+        let p = (p + (drag + pull) / width).clamp(0., 1.);
         let x = -width * (1. - p);
         let scrim = div()
             .id("drawer-scrim")
@@ -135,7 +286,13 @@ impl MobileApp {
             .absolute()
             .inset_0()
             .bg(gpui::black().opacity(0.45 * p))
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                cx.stop_propagation();
+                // The pull that revealed this scrim keeps following the finger.
+                if this.drawer_pull.is_some() {
+                    this.panel_wheel(ev, cx);
+                }
+            }))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -153,7 +310,7 @@ impl MobileApp {
             .w(px(width))
             .flex()
             .flex_col()
-            .bg(t.raised)
+            .bg(t.background)
             .border_r_1()
             .border_color(t.border)
             .pt(px(self.drawer_insets.0))
@@ -164,6 +321,12 @@ impl MobileApp {
                 // Consume every remaining wheel event, including at list edges and
                 // over fixed controls, so the transcript beneath cannot handle it.
                 cx.stop_propagation();
+                // An opening pull slides the drawer under the finger. It still
+                // belongs to that pull, not to drag-to-close.
+                if this.drawer_pull.is_some() {
+                    this.panel_wheel(ev, cx);
+                    return;
+                }
                 match ev.touch_phase {
                     gpui::TouchPhase::Started => {
                         this.drawer_phased = true;
@@ -237,8 +400,8 @@ impl MobileApp {
                 .items_center()
                 .gap(px(8.))
                 .rounded(px(10.))
-                .bg(t.surface)
-                .child(crate::icons::icon(crate::icons::Icon::Search, crate::system::fs(16.), t.text_muted))
+                .ink_border(10., t.text_muted)
+                .child(crate::ink_border::ink_icon("icons/search.svg", 14., 14., t.text_muted))
                 .child(div().id("drawer-search-input").debug_selector(|| "drawer-search-input".into()).flex_1().min_w_0().child(self.drawer_search.clone())),
         )
     }
@@ -252,8 +415,7 @@ impl MobileApp {
             .gap(px(8.))
             .px(px(10.))
             .pt(px(4.))
-            .border_t_1()
-            .border_color(t.border)
+            .ink_top(t.text_muted)
             .child(
                 div()
                     .id("drawer-new-thread").a11y_text_button()
@@ -265,7 +427,7 @@ impl MobileApp {
                     .justify_center()
                     .gap(px(6.))
                     .rounded(px(12.))
-                    .bg(t.surface_elevated)
+                    .ink_border(12., t.text)
                     .cursor_pointer()
                     .active(|el| el.opacity(0.7))
                     .text_size(crate::system::fs(14.))
@@ -288,12 +450,10 @@ impl MobileApp {
                     .items_center()
                     .justify_center()
                     .rounded(px(12.))
-                    .bg(t.surface)
+                    .ink_border(12., t.text_muted)
                     .cursor_pointer()
                     .active(|el| el.opacity(0.7))
-                    .text_size(crate::system::fs(16.))
-                    .text_color(t.text_secondary)
-                    .child(crate::icons::icon(crate::icons::Icon::Refresh, crate::system::fs(18.), t.text_secondary))
+                    .child(crate::ink_border::ink_icon("icons/refresh.svg", 17., 17., t.text_secondary))
                     .on_click(cx.listener(|this, _, _, cx| {
                         crate::haptics::play(crate::haptics::Haptic::Light);
                         this.send(|id| Request::ListSessions { id });
@@ -346,7 +506,8 @@ impl MobileApp {
                     .gap(px(8.))
                     .rounded(px(10.))
                     .cursor_pointer()
-                    .bg(if active { t.surface } else { t.raised })
+                    .when(active, |d| d.bg(t.surface))
+                    .ink_border(10., if active { t.text } else { t.text_muted })
                     .active(|el| el.bg(t.surface))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if id != this.active_tab {
@@ -461,7 +622,8 @@ impl MobileApp {
                 .gap(px(1.))
                 .rounded(px(10.))
                 .cursor_pointer()
-                .bg(if selected { t.surface } else { t.raised })
+                .when(selected, |d| d.bg(t.surface))
+                .ink_border(10., if selected { t.text } else { t.text_muted })
                 .active(|el| el.bg(t.surface))
                 .on_click(cx.listener(move |this, _, _, cx| this.drawer_open_session(sid.clone(), cx)))
                 .child(
@@ -534,20 +696,7 @@ impl MobileApp {
             let sessions_selector = format!("drawer-directory-sessions-{}", dir.as_deref().unwrap_or(""));
             let expanded = searching || self.drawer_directory.expanded(&dir, index == 0);
             directories = directories.child(
-                div()
-                    .id(gpui::SharedString::from(format!("drawer-directory-{}", dir.as_deref().unwrap_or(""))))
-                    .debug_selector(move || header_selector.clone())
-                    .a11y_button(if expanded { "Collapse directory" } else { "Expand directory" })
-                    .flex_none()
-                    .h(px(GROUP_ROW_MIN))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .pl(px(14.))
-                    .pt(px(3.))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .cursor_pointer()
+                directory_header(header_selector, expanded, name, parent, "icons/cloud.svg", t)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         crate::haptics::play(crate::haptics::Haptic::Selection);
                         this.drawer_directory = if expanded {
@@ -557,20 +706,6 @@ impl MobileApp {
                         };
                         cx.notify();
                     }))
-                    .child(crate::icons::icon(if expanded { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::ChevronRight }, px(16.), t.text_muted))
-                    .child(
-                        gpui::svg()
-                            .flex_none()
-                            .path("icons/cloud.svg")
-                            .w(px(13.))
-                            .h(px(8.))
-                            .text_color(t.text_muted),
-                    )
-                    .child(div().flex_none().text_size(crate::system::fs(12.)).text_color(t.text_secondary).child(crate::labels::clip(&name, 26)))
-                    .when_some(parent, |d, parent| {
-                        d.child(div().flex_1().min_w_0().w_full().truncate().text_size(crate::system::fs(11.)).text_color(t.text_muted).child(parent))
-                    })
-                    .child(div().flex_1())
                     .child(
                         // Compact directory action, with a wide horizontal target.
                         div()
@@ -681,9 +816,9 @@ impl MobileApp {
             .items_center()
             .gap(px(8.))
             .rounded_full()
-            .bg(t.surface)
+            .ink_border(ROW_MIN / 2., t.text_muted)
             .cursor_pointer()
-            .active(|el| el.bg(t.background))
+            .active(|el| el.bg(t.surface))
             .on_click(cx.listener(|this, _, _, cx| {
                 crate::haptics::play(crate::haptics::Haptic::Light);
                 this.cancel_voice(cx);
@@ -698,7 +833,7 @@ impl MobileApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(t.surface_elevated)
+                    .ink_border(13., t.text_secondary)
                     .text_size(crate::system::fs(13.))
                     .text_color(t.text_strong)
                     .child(initial),
@@ -712,7 +847,7 @@ impl MobileApp {
                     .text_color(t.text_strong)
                     .child(email),
             )
-            .child(crate::icons::icon(crate::icons::Icon::Settings, crate::system::fs(20.), t.text_muted))
+            .child(crate::ink_border::ink_icon("icons/settings.svg", 17., 17., t.text_muted))
     }
 }
 
@@ -723,7 +858,7 @@ pub(super) fn now_ms() -> u64 {
 pub(super) fn session_status_indicator(
     working: bool,
     open: bool,
-    orb: &gpui::Entity<gpui_thinking_orbs::ThinkingOrb>,
+    _orb: &gpui::Entity<gpui_thinking_orbs::ThinkingOrb>,
     t: &Theme,
 ) -> AnyElement {
     if working {
@@ -733,7 +868,7 @@ pub(super) fn session_status_indicator(
             .flex()
             .items_center()
             .justify_center()
-            .child(orb.clone())
+            .child(crate::ink_border::ink_object_spinner(crate::ink::Shape::Gear, 14., t.text))
             .into_any_element()
     } else {
         div()
@@ -770,6 +905,15 @@ fn activity_ms(s: &SessionInfo) -> u64 {
 
 fn should_close_drawer(drag: f32, width: f32) -> bool {
     drag < -width * CLOSE_SHARE
+}
+
+fn should_open_drawer(pull: f32, width: f32) -> bool {
+    pull >= width * OPEN_SHARE
+}
+
+/// `x` is measured from the screen's left edge.
+pub(super) fn in_pull_zone(x: f32, width: f32) -> bool {
+    width > 0. && x >= 0. && x < width * PULL_ZONE_SHARE
 }
 
 fn matches_query(s: &SessionInfo, q: &str) -> bool {

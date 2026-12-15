@@ -1,6 +1,6 @@
 use super::*;
-use jcode_mobile_core::session::Role;
 use crate::app::{self, lifecycle_coverage::fixture_app};
+use jcode_mobile_core::session::Role;
 
 #[path = "synced_chat_latency_tests.rs"]
 mod latency_tests;
@@ -13,6 +13,68 @@ mod photo_tests;
 
 fn live() -> SyncedSession {
     serde_json::from_value(serde_json::json!({"session_id":"local-chat","source":"local","title":"Computer task","live":true,"busy":false})).unwrap()
+}
+
+#[gpui::test]
+fn startup_local_first_success_claims_lazy_cloud_identity_without_polling(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(app::init);
+    let (view, cx) = cx.add_window_view(fixture_app);
+    view.update(cx, |app, cx| {
+        let account = app.account.clone().unwrap();
+        app.adopt_account(account.clone(), cx);
+        let origin = app.active_tab;
+        let generation = app.auth_generation;
+        let mut placeholder = SessionState::default();
+        placeholder.session_id = Some("local-chat".into());
+        let tab = app.seed_startup_tab(placeholder, cx).unwrap();
+        let mut archived = live();
+        archived.session_id = "archive".into();
+        archived.live = false;
+        let mut cloud = live();
+        cloud.session_id = "cloud-only".into();
+        cloud.source = "cloud".into();
+        let mut second = live();
+        second.session_id = "another-computer".into();
+        app.complete_synced_refresh(&account, generation, Err("network".into()), cx);
+        assert!(app.synced.startup_list_pending);
+        app.complete_synced_refresh(
+            &account,
+            generation,
+            Ok((
+                vec![live(), archived, cloud, second],
+                Err("commands unavailable".into()),
+            )),
+            cx,
+        );
+        assert_eq!(app.active_tab, origin);
+        assert_eq!(app.tab_order.len(), 3);
+        assert_eq!(app.synced.chats.len(), 2);
+        assert!(app.synced.chats.values().all(|c| c.poll_generation == 0));
+        assert_eq!(
+            app.tab_session(tab).unwrap().session_title.as_deref(),
+            Some("Computer task")
+        );
+        app.offline = false;
+        app.open_external_session("local-chat".into(), Some("draft only".into()), cx);
+        assert_eq!(app.active_tab, tab);
+        assert_eq!(app.synced.chats[&tab].poll_generation, 1);
+        assert!(app.connection.is_none() && app.auto_send.is_none());
+        assert_eq!(app.composer.read(cx).text(), "draft only");
+        app.offline = true;
+        app.close_tab(tab, cx);
+        let mut later = live();
+        later.session_id = "later".into();
+        app.complete_synced_refresh(
+            &account,
+            generation,
+            Ok((vec![live(), later], Ok(vec![]))),
+            cx,
+        );
+        assert_eq!(app.tab_order.len(), 2);
+        assert_eq!(app.synced.chats.len(), 1);
+    });
 }
 
 #[gpui::test]
@@ -40,20 +102,30 @@ fn routing_an_existing_offline_open_chat_starts_a_fresh_poll_generation(
 }
 
 #[gpui::test]
-fn archived_local_opens_main_chat_read_only_and_preserves_both_tab_drafts(cx: &mut gpui::TestAppContext) {
+fn archived_local_opens_main_chat_read_only_and_preserves_both_tab_drafts(
+    cx: &mut gpui::TestAppContext,
+) {
     cx.update(app::init);
     let (view, cx) = cx.add_window_view(fixture_app);
     view.update(cx, |app, cx| {
-        app.composer.update(cx, |input, cx| input.set_text("Cloud draft", cx));
+        app.composer
+            .update(cx, |input, cx| input.set_text("Cloud draft", cx));
         let cloud = app.active_tab;
         let mut archived = live();
         archived.live = false;
         app.synced.sessions = vec![archived.clone()];
-        assert!(app.route_known_local_chat("local-chat".into(), Some("Archive reply draft".into()), cx));
+        assert!(app.route_known_local_chat(
+            "local-chat".into(),
+            Some("Archive reply draft".into()),
+            cx
+        ));
         let archive = app.active_tab;
         assert_ne!(archive, cloud);
         assert!(app.is_local_chat());
-        assert!(!app.drawer_open, "archive must use the main transcript, not the raw drawer dump");
+        assert!(
+            !app.drawer_open,
+            "archive must use the main transcript, not the raw drawer dump"
+        );
         assert!(app.connection.is_none());
         app.apply_local_poll(archive, snapshot(false, false, "Archived **answer**"), None);
         assert!(app.local_chat_cloud_failover(&app.session));
@@ -102,16 +174,29 @@ fn polling_decodes_tagged_assistant_text_without_reinterpreting_tools(
     view.update(cx, |app, cx| {
         app.open_local_chat(live(), None, cx);
         let tab = app.active_tab;
-        app.apply_local_poll(tab, snapshot(true, true,
-            "*\u{2063}Check \\*facts\\*\u{2063}*\n\n**Answer**\n\n🔧 bash: ls"), None);
+        app.apply_local_poll(
+            tab,
+            snapshot(
+                true,
+                true,
+                "*\u{2063}Check \\*facts\\*\u{2063}*\n\n**Answer**\n\n🔧 bash: ls",
+            ),
+            None,
+        );
         let answer = &app.session.transcript[1];
         assert_eq!(answer.id, 3);
         assert_eq!(answer.reasoning, "Check *facts*");
         assert_eq!(answer.text, "**Answer**\n\n🔧 bash: ls");
         assert!(answer.tool_calls.is_empty());
         assert!(app.session.transcript[2].text.is_empty());
-        assert_eq!(app.session.transcript[2].tool_calls[0].output, "Tool output");
-        assert_eq!(app.session.transcript[2].tool_calls[0].status, jcode_mobile_core::ToolStatus::Unknown);
+        assert_eq!(
+            app.session.transcript[2].tool_calls[0].output,
+            "Tool output"
+        );
+        assert_eq!(
+            app.session.transcript[2].tool_calls[0].status,
+            jcode_mobile_core::ToolStatus::Unknown
+        );
         app.apply_local_poll(tab, snapshot(true, false, "Rewritten"), None);
         assert_eq!(app.session.transcript.len(), 3);
         assert_eq!(app.session.transcript[1].text, "Rewritten");
@@ -173,7 +258,10 @@ fn polling_updates_parked_tab_replaces_rows_and_tracks_busy_presence(
         assert!(app.local_chat_ready(&app.session));
         assert_eq!(app.session.transcript.len(), 3);
         assert_eq!(app.session.transcript[2].role, Role::Assistant);
-        assert_eq!(app.session.transcript[2].tool_calls[0].output, "Tool output");
+        assert_eq!(
+            app.session.transcript[2].tool_calls[0].output,
+            "Tool output"
+        );
         app.focus_tab(cloud, cx);
         app.apply_local_poll(local, snapshot(true, false, "Rewritten answer"), None);
         assert!(app.session.transcript.is_empty());
@@ -319,7 +407,11 @@ fn drawn_terminal_submission_across_tabs_does_not_wait_for_another_ack(
             .update(cx, |input, cx| input.set_text("Cloud draft", cx));
         app.open_local_chat(live(), Some("Submitted locally".into()), cx);
         app.apply_local_poll(app.active_tab, snapshot(true, false, "Existing"), None);
-        app.synced.chats.get_mut(&app.active_tab).unwrap().submitting = true;
+        app.synced
+            .chats
+            .get_mut(&app.active_tab)
+            .unwrap()
+            .submitting = true;
         cx.notify();
     });
     tap(cx, "tab-0");
@@ -441,7 +533,11 @@ fn drawn_parked_pending_send_keeps_new_draft_and_replaces_transcript_in_order(
     view.update(cx, |app, cx| {
         app.open_local_chat(live(), Some("Submitted draft".into()), cx);
         app.apply_local_poll(app.active_tab, snapshot(true, false, "Existing"), None);
-        app.synced.chats.get_mut(&app.active_tab).unwrap().submitting = true;
+        app.synced
+            .chats
+            .get_mut(&app.active_tab)
+            .unwrap()
+            .submitting = true;
         // Typing is allowed while the submission response is in flight.
         app.composer
             .update(cx, |input, cx| input.set_text("New follow-up draft", cx));
@@ -491,5 +587,36 @@ fn drawn_parked_pending_send_keeps_new_draft_and_replaces_transcript_in_order(
             vec![0, 3, 8]
         );
         assert_eq!(app.session.transcript[1].text, "Rewritten final");
+    });
+}
+
+#[gpui::test]
+fn startup_local_ignores_previous_login_and_preserves_active_cloud(cx: &mut gpui::TestAppContext) {
+    cx.update(app::init);
+    let (view, cx) = cx.add_window_view(fixture_app);
+    view.update(cx, |app, cx| {
+        let account = app.account.clone().unwrap();
+        let old = app.auth_generation;
+        app.adopt_account(account.clone(), cx);
+        let active = app.active_tab;
+        app.session.session_id = Some("cloud-in-use".into());
+        let mut overlap = live();
+        overlap.session_id = "cloud-in-use".into();
+        app.complete_synced_refresh(&account, old, Ok((vec![live()], Ok(vec![]))), cx);
+        assert!(app.synced.startup_list_pending);
+        assert_eq!(app.tab_order, [active]);
+        app.complete_synced_refresh(
+            &account,
+            app.auth_generation,
+            Ok((vec![overlap, live(), live()], Ok(vec![]))),
+            cx,
+        );
+        assert!(!app.is_local_chat());
+        assert_eq!(app.active_tab, active);
+        assert_eq!(app.tab_order.len(), 2);
+        let mut cloud = SessionState::default();
+        cloud.session_id = Some("local-chat".into());
+        assert!(app.seed_startup_tab(cloud, cx).is_none());
+        assert_eq!(app.synced.chats.len(), 1);
     });
 }

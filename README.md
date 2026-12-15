@@ -13,14 +13,19 @@ The GPUI app also runs in a phone-sized desktop window for development. Both mob
 ## What's here
 
 - Chat transcripts with Markdown rendering and tool-call summaries.
-- Multiple sessions, session tabs, and a sidebar.
+- Photos and videos from **+ → Photos & Videos**. On iOS, **Video File** also opens Files. Choose MP4, MOV or WebM clips up to 16 MiB each and a model that accepts video. Computer-synced chats allow 1 MiB total across up to four attachments and require a compatible live computer and sync service.
+- On startup, session tabs include live sessions reported by your linked computers and non-archived cloud chats active in the past 24 hours, including chats started on mobile. Background tabs load their conversations when selected. Older chats remain available in the sidebar.
 - Model and provider selection.
 - Cloud account and SSH connection support, plus paired-server connections.
+  Cloud inference uses the shared serverless runtime through a workspace relay.
+  See [the runtime boundary and rollout requirements](docs/CLOUD_RUNTIME.md).
 - Mobile session synchronization and continuation.
 - iOS integrations for notifications, sharing, deep links, and extensions.
 - A desktop preview for iterating on the mobile interface.
 
 Some capabilities require a configured account, a compatible Jcode server, or platform-specific provisioning. See the focused guides below for setup details and limitations.
+
+Startup uses the signed-in account's live catalogs, not cached sidebar entries. It resumes the newest eligible cloud chat, or opens a fresh chat if there isn't one. Local computers must have mobile sync enabled and be reporting live presence. To include live sessions older than the sync service's normal 500-row history window, the `subscription-api` Worker must support `include_live=1` (backend commit `daa63e1`). Older Workers still return the normal list.
 
 ## Development
 
@@ -123,7 +128,7 @@ Small, focused changes are welcome. Include reproduction steps for bugs, describ
 - Direct connection: pair with your own daemon's Harness gateway over HTTPS (Tailscale Serve), without a Jcode Cloud account. See [Direct connection](docs/DIRECT_CONNECTION.md) for owner steps, failure messages and the compatibility table. Code: `crates/jcode-mobile-core/src/direct.rs`, `src/app/ask_card.rs`, `Endpoint::Cloud` branch in `connection.rs`.
 - Ask and approval cards (`AskRequest`): the fork's daemon never answers for the user, so the app renders the card and sends `AnswerAsk`.
 - Live probe against a private daemon: `JCODE_PROBE_ORIGIN=... JCODE_PROBE_CODE=... cargo run -p jcode-mobile-core --example direct_probe`.
-- macOS builds: `scripts/android-build.sh` picks the NDK's `darwin-x86_64` toolchain (Rosetta on Apple silicon) and needs bash 4+ (`brew install bash`) and JDK 17 (`javac --release 8`). `docs/PERFORMANCE.md` and `docs/performance.md` differ only by case; check out on a case-sensitive volume or leave the former alone.
+- macOS builds: `scripts/android-build.sh` picks the NDK's `darwin-x86_64` toolchain (Rosetta on Apple silicon) and needs bash 4+ (`brew install bash`) and JDK 17 (`javac --release 8`).
 - UI audit (Android): chrome glyphs are vector icons (`src/icons.rs`, `assets/icons`), never text glyphs, because phones without a matching fallback font drew empty boxes. Truncated labels need a definite width (`.w_full()` or `.flex_1()`) for GPUI's ellipsis to apply. The start screen is one scroll surface. Voice for direct pairings goes through the daemon's `transcribe_audio` (`src/voice_stream.rs`, `Recording::start_direct`).
 - Device test (one command): `tests/device/run.sh` boots the `jm-tall` AVD headless (or uses an attached device / `ANDROID_SERIAL`), builds and installs a **debug** APK (it carries a test hook that release builds do not: `src/app/e2e.rs`, enabled only by the `jcode_e2e` intent extra), starts a private daemon (own `JCODE_HOME`, socket and gateway port, stub model and transcription backends, seeded sessions incl. one with a >16 MiB history, `JCODE_TEST_SESSION=1`; nothing of your real setup) and runs `tests/device/driver.py`: pair, list, open small and large session (history must load), send/stream/stop, ask-card answer, voice with microphone audio injected into the emulator (stub backend), reconnect after a daemon restart. Assertions are on app state read from the device; a failure saves a screenshot and the state JSON in `tests/device/artifacts/`. Needs `jcode` >= the pinned version on PATH (or `JCODE_BIN`), the Android SDK + emulator, python3; the voice step bootstraps a small venv (`tests/device/.venv`) for the emulator's gRPC audio API and is skipped on a physical device. About 3-5 minutes once built.
 - Session open: the daemon sends a session's whole history as one WebSocket message (about 19 MB for a 600-message session). The SDK's default 16 MiB frame limit dropped that connection silently and the app reconnected forever; the pinned `jcode-sdk` raises the limit (xenking/jcode `8252d68f5`), and `Connection` now fails visibly after three connections that die before delivering history. The UI shows "Loading conversation…" until history arrives.

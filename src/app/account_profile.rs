@@ -26,6 +26,9 @@ impl MobileApp {
         self.drawer_drag = 0.;
         self.drawer_drag_last = None;
         self.drawer_finger = false;
+        self.drawer_pull = None;
+        self.drawer_pull_last = None;
+        self.pan_origin = None;
         self.drawer_directory = Default::default();
         self.feel = Default::default();
         self.swipe = Default::default();
@@ -52,6 +55,9 @@ impl MobileApp {
         }
         self.tab_order = vec![self.active_tab];
         self.tab_motion.clear();
+        self.startup_dismissed.clear();
+        self.startup_cloud_seeded = false;
+        self.tab_strip_anchor = None;
         self.composer.update(cx, |input, cx| {
             input.restore_draft(InputDraft::default(), cx)
         });

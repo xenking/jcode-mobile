@@ -1006,7 +1006,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 [[package]]
 name = "cgl"
 version = "0.3.2"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "libc",
 ]
@@ -1160,7 +1160,7 @@ dependencies = [
 [[package]]
 name = "collections"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "gpui_util",
  "indexmap",
@@ -1692,7 +1692,7 @@ dependencies = [
 [[package]]
 name = "derive_refineable"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2617,7 +2617,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.57.0",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -2643,7 +2643,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.2.2"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2722,7 +2722,7 @@ dependencies = [
 [[package]]
 name = "gpui_android"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "accesskit",
  "android-activity",
@@ -2742,7 +2742,7 @@ dependencies = [
 [[package]]
 name = "gpui_apple"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "anyhow",
  "block",
@@ -2771,7 +2771,7 @@ dependencies = [
 [[package]]
 name = "gpui_ios"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2795,7 +2795,7 @@ dependencies = [
 [[package]]
 name = "gpui_linux"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2841,7 +2841,7 @@ dependencies = [
 [[package]]
 name = "gpui_macos"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2888,7 +2888,7 @@ dependencies = [
 [[package]]
 name = "gpui_macros"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -2899,7 +2899,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "console_error_panic_hook",
  "gpui",
@@ -2914,7 +2914,7 @@ dependencies = [
 [[package]]
 name = "gpui_shared_string"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "schemars",
  "serde",
@@ -2924,7 +2924,7 @@ dependencies = [
 [[package]]
 name = "gpui_util"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "anyhow",
  "log",
@@ -2934,7 +2934,7 @@ dependencies = [
 [[package]]
 name = "gpui_web"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -2962,7 +2962,7 @@ dependencies = [
 [[package]]
 name = "gpui_wgpu"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2988,7 +2988,7 @@ dependencies = [
 [[package]]
 name = "gpui_windows"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -3022,6 +3022,25 @@ dependencies = [
  "ff",
  "rand_core 0.10.1",
  "subtle",
+]
+
+[[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -3213,7 +3232,7 @@ dependencies = [
 [[package]]
 name = "http_client"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3237,6 +3256,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "httpdate"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3250,13 +3275,15 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -3286,9 +3313,9 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.21"
+version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3303,9 +3330,12 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
+ "sync_wrapper",
+ "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry",
 ]
 
 [[package]]
@@ -3320,7 +3350,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.57.0",
+ "windows-core 0.62.2",
 ]
 
 [[package]]
@@ -3547,9 +3577,9 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "is-docker"
@@ -3595,9 +3625,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "jcode-agent-runtime"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "jcode-session-types",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "jcode-applet-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "serde",
  "serde_json",
@@ -3606,21 +3646,32 @@ dependencies = [
 [[package]]
 name = "jcode-background-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "jcode-batch-types"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "jcode-message-types",
  "serde",
 ]
 
 [[package]]
 name = "jcode-build-support"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "anyhow",
  "chrono",
  "jcode-core",
+ "jcode-env",
  "jcode-selfdev-types",
  "jcode-storage",
+ "jcode-sys",
  "jcode-transport",
  "libc",
  "serde",
@@ -3629,32 +3680,66 @@ dependencies = [
 ]
 
 [[package]]
+name = "jcode-config-types"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "jcode-env",
+ "jcode-message-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jcode-core"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "chrono",
+ "jcode-env",
+ "jcode-sys",
  "libc",
  "rand 0.9.5",
  "unicode-properties",
  "unicode-segmentation",
- "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "jcode-env"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "dirs 5.0.1",
+ "tokio",
+]
+
+[[package]]
+name = "jcode-gateway-types"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "futures-util",
+ "serde",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
 name = "jcode-harness-api"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "jcode-applet-types",
  "jcode-background-types",
+ "jcode-env",
  "jcode-message-types",
+ "jcode-protocol",
  "jcode-selfdev-types",
  "jcode-session-types",
  "jcode-side-panel-types",
+ "jcode-sys",
  "jcode-todo-policy",
  "jcode-usage-types",
- "libc",
  "serde",
  "serde_json",
 ]
@@ -3662,10 +3747,11 @@ dependencies = [
 [[package]]
 name = "jcode-logging"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "chrono",
  "jcode-core",
+ "jcode-env",
  "jcode-storage",
  "serde_json",
  "tokio",
@@ -3674,7 +3760,7 @@ dependencies = [
 [[package]]
 name = "jcode-message-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "chrono",
  "serde",
@@ -3685,7 +3771,6 @@ dependencies = [
 name = "jcode-mobile"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "block2 0.6.2",
  "futures",
  "gpui",
@@ -3700,6 +3785,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-ui-kit",
  "objc2-user-notifications",
+ "resvg",
  "serde_json",
  "syn 2.0.119",
  "tokio",
@@ -3731,12 +3817,71 @@ dependencies = [
 ]
 
 [[package]]
+name = "jcode-plan"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "jcode-protocol"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "jcode-applet-types",
+ "jcode-background-types",
+ "jcode-batch-types",
+ "jcode-config-types",
+ "jcode-message-types",
+ "jcode-plan",
+ "jcode-provider-core",
+ "jcode-selfdev-types",
+ "jcode-session-types",
+ "jcode-side-panel-types",
+ "jcode-usage-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "jcode-provider-core"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bytes",
+ "flate2",
+ "futures",
+ "httpdate",
+ "jcode-agent-runtime",
+ "jcode-env",
+ "jcode-logging",
+ "jcode-message-types",
+ "jcode-schema-dialect",
+ "jcode-tool-types",
+ "jcode-usage-types",
+ "rand 0.9.5",
+ "reqwest",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "webpki-roots 1.0.11",
+ "zstd",
+]
+
+[[package]]
 name = "jcode-provider-env"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "anyhow",
  "jcode-core",
+ "jcode-env",
  "jcode-logging",
  "jcode-provider-metadata",
  "jcode-storage",
@@ -3745,7 +3890,7 @@ dependencies = [
 [[package]]
 name = "jcode-provider-metadata"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "url",
 ]
@@ -3753,25 +3898,40 @@ dependencies = [
 [[package]]
 name = "jcode-routing-policy"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "serde",
 ]
 
 [[package]]
+name = "jcode-schema-dialect"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "jcode-env",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jcode-sdk"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "futures",
  "jcode-applet-types",
  "jcode-build-support",
+ "jcode-env",
+ "jcode-gateway-types",
  "jcode-harness-api",
  "jcode-logging",
  "jcode-provider-metadata",
+ "jcode-session-types",
+ "jcode-sys",
  "jcode-todo-policy",
+ "jcode-tool-types",
  "jcode-transport",
  "jsonschema",
  "libc",
@@ -3793,10 +3953,11 @@ dependencies = [
 [[package]]
 name = "jcode-selfdev-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "anyhow",
  "chrono",
+ "jcode-env",
  "serde",
  "toml 0.8.23",
 ]
@@ -3804,7 +3965,7 @@ dependencies = [
 [[package]]
 name = "jcode-session-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "chrono",
  "jcode-message-types",
@@ -3818,7 +3979,7 @@ dependencies = [
 [[package]]
 name = "jcode-side-panel-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "serde",
 ]
@@ -3826,21 +3987,30 @@ dependencies = [
 [[package]]
 name = "jcode-storage"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "anyhow",
- "dirs 5.0.1",
  "jcode-core",
- "libc",
+ "jcode-env",
+ "jcode-sys",
  "rand 0.9.5",
  "serde",
  "serde_json",
 ]
 
 [[package]]
+name = "jcode-sys"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "libc",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "jcode-task-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "chrono",
  "jcode-message-types",
@@ -3851,7 +4021,7 @@ dependencies = [
 [[package]]
 name = "jcode-todo-policy"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "chrono",
  "jcode-logging",
@@ -3862,11 +4032,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jcode-tool-types"
+version = "0.1.0"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jcode-transport"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "hex",
+ "jcode-sys",
  "sha2 0.10.9",
  "tokio",
  "windows-sys 0.59.0",
@@ -3875,7 +4055,7 @@ dependencies = [
 [[package]]
 name = "jcode-usage-types"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "serde",
 ]
@@ -3883,11 +4063,13 @@ dependencies = [
 [[package]]
 name = "jcode-voice"
 version = "0.1.0"
-source = "git+https://github.com/xenking/jcode?rev=13fecc7464bfe95a72029993d6b95d3e58e8b87f#13fecc7464bfe95a72029993d6b95d3e58e8b87f"
+source = "git+https://github.com/xenking/jcode?rev=6c64531bb719121c63ba1da2ea614f69c9376c5e#6c64531bb719121c63ba1da2ea614f69c9376c5e"
 dependencies = [
  "base64 0.22.1",
  "futures",
+ "jcode-env",
  "jcode-provider-env",
+ "jcode-sys",
  "regex",
  "rustls",
  "serde_json",
@@ -4349,7 +4531,7 @@ checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 [[package]]
 name = "media"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "anyhow",
  "bindgen",
@@ -4404,6 +4586,12 @@ name = "micromap"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a86d3146ed3995b5913c414f6664344b9617457320782e64f0bb44afd49d74"
+
+[[package]]
+name = "mime"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "minimal-lexical"
@@ -5327,7 +5515,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "perf"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "collections",
  "serde",
@@ -6152,7 +6340,7 @@ dependencies = [
 [[package]]
 name = "refineable"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "derive_refineable",
 ]
@@ -6200,9 +6388,11 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "encoding_rs",
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -6211,6 +6401,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -6223,12 +6414,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
  "webpki-roots 1.0.11",
 ]
@@ -6544,17 +6737,14 @@ dependencies = [
 
 [[package]]
 name = "schannel"
-version = "0.1.30"
+version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
-dependencies = [
- "windows-sys 0.61.2",
-]
+checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "scheduler"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "async-task",
  "backtrace",
@@ -7213,7 +7403,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "sum_tree"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "heapless",
  "log",
@@ -7352,9 +7542,9 @@ dependencies = [
 
 [[package]]
 name = "sync_wrapper"
-version = "1.0.2"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
+checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 dependencies = [
  "futures-core",
 ]
@@ -7391,6 +7581,27 @@ dependencies = [
  "ntapi",
  "rayon",
  "windows 0.57.0",
+]
+
+[[package]]
+name = "system-configuration"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.10.1",
+ "system-configuration-sys",
+]
+
+[[package]]
+name = "system-configuration-sys"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]
@@ -7604,6 +7815,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
@@ -7645,6 +7857,20 @@ dependencies = [
  "tokio-rustls",
  "tungstenite",
  "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "libc",
+ "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
@@ -8095,7 +8321,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 [[package]]
 name = "util_macros"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "perf",
  "quote",
@@ -8312,6 +8538,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -9678,7 +9917,7 @@ checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 [[package]]
 name = "zlog"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9693,9 +9932,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
+name = "zstd"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "8.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.0+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+dependencies = [
+ "cc",
+ "pkg-config",
+]
+
+[[package]]
 name = "ztracing"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -9706,7 +9973,7 @@ dependencies = [
 [[package]]
 name = "ztracing_macro"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/gpui?rev=2257af1a5628de64ff3ce385139aeb23e330bf74#2257af1a5628de64ff3ce385139aeb23e330bf74"
+source = "git+https://github.com/1jehuang/gpui?rev=3589779ef865497a475632dd6be232d6bfc1a97c#3589779ef865497a475632dd6be232d6bfc1a97c"
 
 [[package]]
 name = "zune-core"

@@ -228,12 +228,14 @@ fn keyboard_bridge_directory_go_preserves_unicode_composer(cx: &mut TestAppConte
     let composer = view.read_with(cx, |app, _| app.composer.clone());
     tap(cx, "composer-input");
     cx.simulate_input("草稿👩🏽‍💻e\u{301}");
+    // The row under the input is hidden while the keyboard is up.
+    cx.update(|window, cx| window.blur(cx));
     settle(&view, cx);
     tap(cx, "location");
     tap(cx, "dir-input");
     settle(&view, cx);
     let dir = view.read_with(cx, |app, _| app.dir_input.clone());
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes("secondary-a");
     cx.simulate_input("/界");
     tap(cx, "sim-key-0");
     assert_eq!(text(&dir, cx), "/界q");

@@ -1,5 +1,4 @@
-// Photo attachments for the composer. UIKit owns the camera and the photo
-// library picker, so Swift presents them and hands encoded JPEGs to Rust.
+// Composer attachments. Hand Rust scaled JPEGs or unchanged video files.
 //
 // The library uses PHPickerViewController, which runs out of process and needs
 // no photo-library permission. The camera needs NSCameraUsageDescription
@@ -11,11 +10,13 @@ import PhotosUI
 import AVFoundation
 import ImageIO
 import UniformTypeIdentifiers
+import ObjectiveC.runtime
 
-/// status 0: one image (bytes, len, media type). Called once per image.
-/// status 1: finished, every image was delivered.
+/// status 0: one attachment (bytes, len, media type).
+/// status 1: finished, every item was processed.
 /// status 2: the user cancelled.
 /// status 3: unavailable (no camera, permission denied, nothing readable).
+/// status 4/5: one video was too large / unreadable. Not terminal.
 public typealias MediaCallback = @convention(c) (Int32, UnsafePointer<UInt8>?, Int, UnsafePointer<CChar>?) -> Void
 
 /// Longest side sent to the model. Larger photos are scaled down first: a
@@ -25,6 +26,34 @@ private let maxSide: CGFloat = 1440
 private let jpegQuality: CGFloat = 0.78
 // Four photos plus base64 and command metadata fit in the sync store's row.
 private let maxPhotoBytes = 240 * 1024
+private let maxVideoBytes = 16 * 1024 * 1024
+
+private enum PickedMedia {
+    case file(Data, String)
+    case tooLarge, invalidVideo, unavailable
+}
+
+/// Read only while the item provider's temporary URL or Files grant is valid.
+private func readVideo(_ url: URL?) -> PickedMedia {
+    guard let url else { return .invalidVideo }
+    let mime: String
+    switch url.pathExtension.lowercased() {
+    case "mp4", "m4v": mime = "video/mp4"
+    case "mov": mime = "video/quicktime"
+    case "webm": mime = "video/webm"
+    default: return .invalidVideo
+    }
+    do {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var data = Data()
+        while let chunk = try file.read(upToCount: min(64 * 1024, maxVideoBytes + 1 - data.count)), !chunk.isEmpty {
+            guard data.count + chunk.count <= maxVideoBytes else { return .tooLarge }
+            data.append(chunk)
+        }
+        return data.isEmpty ? .invalidVideo : .file(data, mime)
+    } catch { return .invalidVideo }
+}
 
 private func topController() -> UIViewController? {
     let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -65,8 +94,93 @@ private func encode(_ image: UIImage) -> Data? {
         let ratio = lastBytes > 0 ? sqrt(Double(maxPhotoBytes) / Double(lastBytes)) : 0.72
         side = max(320, (side * CGFloat(min(0.82, max(0.55, ratio)))).rounded())
     }
-    return current.jpegData(compressionQuality: 0.45)
+    guard let data = current.jpegData(compressionQuality: 0.45), data.count <= maxPhotoBytes else { return nil }
+    return data
 }
+
+// GPUI's UITextInteraction owns the gestures, caret and selection handles.
+// Customize its UITextInput menu rather than adding competing recognizers or
+// replacing the keyboard responder. Only the composer opts into this policy.
+private var composerMenuEnabled = false
+private var composerEditCallback: ComposerEditCallback?
+private var composerMenuInstalled = false
+public typealias ComposerEditCallback = @convention(c) (Int32) -> Void
+
+private func installComposerMenu() {
+    guard !composerMenuInstalled, let cls = NSClassFromString("GPUIView") else { return }
+    let canSelector = NSSelectorFromString("canPerformAction:withSender:")
+    guard let canMethod = class_getInstanceMethod(cls, canSelector),
+          let pasteMethod = class_getInstanceMethod(cls, NSSelectorFromString("paste:")) else { return }
+    typealias CanPerform = @convention(c) (AnyObject, Selector, Selector, AnyObject?) -> Bool
+    typealias Paste = @convention(c) (AnyObject, Selector, AnyObject?) -> Void
+    let originalCan = unsafeBitCast(method_getImplementation(canMethod), to: CanPerform.self)
+    let originalPaste = unsafeBitCast(method_getImplementation(pasteMethod), to: Paste.self)
+    let canBlock: @convention(block) (AnyObject, Selector, AnyObject?) -> Bool = { view, action, sender in
+        if composerMenuEnabled {
+            return action == NSSelectorFromString("paste:") || action == NSSelectorFromString("selectAll:")
+        }
+        return originalCan(view, canSelector, action, sender)
+    }
+    class_replaceMethod(cls, canSelector, imp_implementationWithBlock(canBlock), method_getTypeEncoding(canMethod))
+    let pasteSelector = NSSelectorFromString("paste:")
+    let pasteBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { view, sender in
+        if composerMenuEnabled { composerEditCallback?(0) }
+        else { originalPaste(view, pasteSelector, sender) }
+    }
+    class_replaceMethod(cls, pasteSelector, imp_implementationWithBlock(pasteBlock), method_getTypeEncoding(pasteMethod))
+
+    // UITextInput's iOS 16+ menu hook. Discard suggested actions, including
+    // Look Up, Translate, AutoFill, Copy and Cut. Both requested actions remain
+    // present even for an empty draft or clipboard.
+    let menuSelector = NSSelectorFromString("editMenuForTextRange:suggestedActions:")
+    let menuBlock: @convention(block) (AnyObject, AnyObject, NSArray) -> UIMenu? = { _, _, _ in
+        guard composerMenuEnabled else { return nil }
+        return UIMenu(children: [
+            UIAction(title: "Paste") { _ in composerEditCallback?(0) },
+            UIAction(title: "Select All") { _ in composerEditCallback?(1) },
+        ])
+    }
+    class_addMethod(cls, menuSelector, imp_implementationWithBlock(menuBlock), "@@:@@")
+    composerMenuInstalled = true
+}
+
+/// Configure on the main thread while rendering the focused input. Does not
+/// inspect the clipboard until the user explicitly chooses Paste.
+@_cdecl("jcode_composer_menu")
+public func jcode_composer_menu(_ enabled: Int32, _ callback: ComposerEditCallback?) {
+    installComposerMenu()
+    composerMenuEnabled = enabled != 0
+    composerEditCallback = callback
+}
+
+public typealias ClipboardCallback = @convention(c) (UnsafeMutableRawPointer?, Int32, UnsafePointer<UInt8>?, Int) -> Void
+
+/// Synchronous, main-thread clipboard read. The callback must copy bytes before
+/// returning. Kind 0 is bounded JPEG, kind 1 is UTF-8 text. Prefer images over
+/// accompanying strings (for example a copied photo's URL).
+@_cdecl("jcode_clipboard_read")
+public func jcode_clipboard_read(_ context: UnsafeMutableRawPointer?, _ callback: ClipboardCallback?) -> Int32 {
+    guard let callback else { return 0 }
+    let board = UIPasteboard.general
+    let data: Data
+    let kind: Int32
+    if board.hasImages {
+        guard let image = board.image, let encoded = encode(image) else { return 0 }
+        data = encoded
+        kind = 0
+    } else {
+        guard let text = board.string else { return 0 }
+        data = Data(text.utf8)
+        kind = 1
+    }
+    data.withUnsafeBytes { raw in
+        callback(context, kind, raw.bindMemory(to: UInt8.self).baseAddress, data.count)
+    }
+    return 1
+}
+
+/// The same bounded JPEG encoding, for the inline camera (InlineCamera.swift).
+func encodePhoto(_ image: UIImage) -> Data? { encode(image) }
 
 /// Hardware-subsampled decode from a photo-library file URL via ImageIO.
 /// Avoids decoding a full 12-48 MP HEIC/JPEG bitmap into RAM.
@@ -85,7 +199,7 @@ private func encode(fileURL: URL) -> Data? {
 }
 
 private final class MediaSession: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate,
-    PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate
+    PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate
 {
     static var current: MediaSession?
     private let callback: MediaCallback
@@ -93,11 +207,18 @@ private final class MediaSession: NSObject, UIImagePickerControllerDelegate, UIN
 
     init(_ callback: @escaping MediaCallback) { self.callback = callback }
 
-    private func deliver(_ data: Data) {
-        data.withUnsafeBytes { raw in
-            "image/jpeg".withCString { type in
-                callback(0, raw.bindMemory(to: UInt8.self).baseAddress, data.count, type)
+    private func deliver(_ item: PickedMedia) {
+        guard !finished else { return }
+        switch item {
+        case let .file(data, mime):
+            data.withUnsafeBytes { raw in
+                mime.withCString { type in
+                    callback(0, raw.bindMemory(to: UInt8.self).baseAddress, data.count, type)
+                }
             }
+        case .tooLarge: callback(4, nil, 0, nil)
+        case .invalidVideo: callback(5, nil, 0, nil)
+        case .unavailable: break
         }
     }
 
@@ -117,7 +238,7 @@ private final class MediaSession: NSObject, UIImagePickerControllerDelegate, UIN
         DispatchQueue.global(qos: .userInitiated).async {
             let data = image.flatMap(encode)
             DispatchQueue.main.async {
-                if let data { self.deliver(data); self.finish(1) } else { self.finish(3) }
+                if let data { self.deliver(.file(data, "image/jpeg")); self.finish(1) } else { self.finish(3) }
             }
         }
     }
@@ -131,34 +252,54 @@ private final class MediaSession: NSObject, UIImagePickerControllerDelegate, UIN
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
         guard !results.isEmpty else { finish(2); return }
-        var encoded = [Data?](repeating: nil, count: results.count)
-        let lock = NSLock()
-        let group = DispatchGroup()
-        for (i, result) in results.enumerated() {
-            let provider = result.itemProvider
-            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                group.enter()
-                provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
-                    let data = url.flatMap(encode(fileURL:))
-                    lock.lock(); encoded[i] = data; lock.unlock()
-                    group.leave()
-                }
-            } else if provider.canLoadObject(ofClass: UIImage.self) {
-                group.enter()
-                provider.loadObject(ofClass: UIImage.self) { object, _ in
-                    let data = (object as? UIImage).flatMap(encode)
-                    lock.lock(); encoded[i] = data; lock.unlock()
-                    group.leave()
-                }
+        load(results[...])
+    }
+
+    // Preserve selection order and hold at most one additional video in Swift.
+    private func load(_ results: ArraySlice<PHPickerResult>, failed: Bool = false) {
+        guard !finished else { return }
+        guard let provider = results.first?.itemProvider else { finish(failed ? 3 : 1); return }
+        let next: (PickedMedia) -> Void = { item in
+            DispatchQueue.main.async {
+                self.deliver(item)
+                if case .unavailable = item { self.load(results.dropFirst(), failed: true) }
+                else { self.load(results.dropFirst(), failed: failed) }
             }
         }
-        group.notify(queue: .main) {
-            // Keep the order the user selected them in.
-            let ready = encoded.compactMap { $0 }
-            for data in ready { self.deliver(data) }
-            self.finish(ready.isEmpty ? 3 : 1)
+        // A movie provider may also offer an image preview. Never send that frame.
+        if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
+            provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier) { url, _ in
+                next(readVideo(url))
+            }
+        } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
+                next(url.flatMap(encode(fileURL:)).map { .file($0, "image/jpeg") } ?? .unavailable)
+            }
+        } else if provider.canLoadObject(ofClass: UIImage.self) {
+            provider.loadObject(ofClass: UIImage.self) { object, _ in
+                next((object as? UIImage).flatMap(encode).map { .file($0, "image/jpeg") } ?? .unavailable)
+            }
+        } else { next(.unavailable) }
+    }
+
+    // Files also exposes clips (notably WebM) that Photos cannot import.
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { finish(2); return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            var result = PickedMedia.invalidVideo
+            NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: nil) { file in
+                result = readVideo(file)
+            }
+            DispatchQueue.main.async { [result] in
+                self.deliver(result)
+                self.finish(1)
+            }
         }
     }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(2) }
 
     // Swipe-to-dismiss on either sheet.
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
@@ -176,9 +317,19 @@ private func present(_ source: Int32, _ limit: Int, _ session: MediaSession) {
         picker.delegate = session
         top.present(picker, animated: true)
         picker.presentationController?.delegate = session
+    } else if source == 2 {
+        var types: [UTType] = [.mpeg4Movie, .quickTimeMovie]
+        if let webm = UTType(filenameExtension: "webm") { types.append(webm) }
+        if let m4v = UTType(filenameExtension: "m4v") { types.append(m4v) }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types)
+        picker.delegate = session
+        top.present(picker, animated: true)
+        picker.presentationController?.delegate = session
     } else {
         var config = PHPickerConfiguration()
-        config.filter = .images
+        config.filter = .any(of: [.images, .videos])
+        config.preferredAssetRepresentationMode = .current
+        config.selection = .ordered
         config.selectionLimit = max(1, limit)
         let picker = PHPickerViewController(configuration: config)
         picker.delegate = session
@@ -199,8 +350,8 @@ public func jcode_media_camera_available() -> Int32 {
 }
 
 #if canImport(UIKit)
-/// Presents the camera (`source` 0) or the photo library (`source` 1, up to
-/// `limit` photos). Returns 0 when nothing could be presented, in which case
+/// Presents the camera (0), Photos (1, up to `limit` items), or a video file
+/// picker (2). Returns 0 when nothing could be presented, in which case
 /// the callback is never called. Call on the main thread.
 @_cdecl("jcode_media_pick")
 public func jcode_media_pick(_ source: Int32, _ limit: Int32, _ callback: MediaCallback?) -> Int32 {

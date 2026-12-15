@@ -14,13 +14,16 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "cloud_runtime.rs"]
+mod cloud_runtime;
+
 /// Opens a fresh transport for each (re)connect attempt.
 pub type TransportFactory = Arc<dyn Fn() -> jcode_sdk::Result<Box<dyn Transport>> + Send + Sync>;
 
 /// Where a connection goes.
 #[derive(Clone)]
 pub enum Endpoint {
-    /// The user's Jcode Cloud host, woken on demand, over in-process SSH.
+    /// The cloud workspace over pinned SSH, relaying agent turns to serverless.
     Cloud(crate::cloud::Account),
     /// Any transport carrying harness API frames (tests, future gateways).
     Custom(TransportFactory),
@@ -41,6 +44,8 @@ pub struct Config {
     pub max_reconnect_attempts: Option<u32>,
     pub base_backoff: Duration,
     pub working_dir: Option<String>,
+    /// Only the implicit startup connection may pick an existing cloud conversation.
+    pub restore_recent_on_startup: bool,
     /// Create an independent fork of this session on the first connection.
     /// Once created, reconnects attach to the fork rather than forking again.
     pub fork_from: Option<String>,
@@ -59,6 +64,7 @@ impl Config {
             max_reconnect_attempts: None,
             base_backoff: Duration::from_secs(1),
             working_dir: None,
+            restore_recent_on_startup: false,
             fork_from: None,
         }
     }
@@ -69,7 +75,7 @@ impl Config {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Request {
     Message { id: u64, content: String },
-    /// A prompt with attached photos. Base64 encoding happens on the wire.
+    /// A prompt with attached photos or videos. Base64 encoding happens on the wire.
     MessageWithImages { id: u64, content: String, images: Vec<SessionImage> },
     Cancel { id: u64 },
     SoftInterrupt { id: u64, content: String, urgent: bool },
@@ -86,6 +92,8 @@ pub enum Request {
     ListSessions { id: u64 },
     /// Answer an ask card; `AskResponse::default()` declines it.
     AnswerAsk { id: u64, request_id: String, response: jcode_sdk::AskResponse },
+    /// Account router usage (answered with a `usage` `RuntimeCommandResult`).
+    AccountUsage { id: u64 },
 }
 
 enum Command {
@@ -174,7 +182,10 @@ fn classify(e: jcode_sdk::Error) -> Failure {
     record_error(&e.kind);
     match e.kind {
         ErrorKind::Cancelled => Failure::Stopped,
-        ErrorKind::CloudAuth | ErrorKind::CloudNotEntitled | ErrorKind::HostKeyMismatch => {
+        // Deterministic launch errors need an update or configuration fix,
+        // not another connection attempt. Transient EOF stays Disconnected.
+        ErrorKind::CloudAuth | ErrorKind::CloudNotEntitled | ErrorKind::HostKeyMismatch
+        | ErrorKind::StartupFailed | ErrorKind::LaunchFailed | ErrorKind::JcodeNotFound => {
             Failure::Fatal(e.message)
         }
         // A revoked token, a wrong address or an untrusted certificate stay
@@ -315,17 +326,40 @@ fn open(config: &Config, inbox: &Mutex<Inbox>, emit: &dyn Fn(ConnectionOutput)) 
 /// How long to wait for the RuntimeInfo attach pushes before asking for it.
 const RUNTIME_INFO_FALLBACK: Duration = Duration::from_secs(8);
 
-/// Newest sessions fetched for the sidebar.
 const SESSION_LIST_LIMIT: u32 = 80;
 
+#[derive(Clone, Copy)]
+enum StartupStage {
+    Attach,
+    Create,
+    Fork,
+    ValidateRuntime,
+}
+
+fn startup_progress(cloud: bool, stage: StartupStage, emit: &dyn Fn(ConnectionOutput)) {
+    if cloud {
+        let message = match stage {
+            StartupStage::Attach => "Reopening your Jcode session…",
+            StartupStage::Create => "Creating your Jcode session…",
+            StartupStage::Fork => "Forking your Jcode session…",
+            StartupStage::ValidateRuntime => "Checking the Jcode serverless runtime…",
+        };
+        emit(ConnectionOutput::Phase(ConnectionPhase::Provisioning { message: message.into() }));
+    }
+}
+
 /// Resume exactly the requested session, or create one only for a fresh start.
-fn attach(client: &JcodeClient, resume: Option<&str>, working_dir: Option<String>) -> jcode_sdk::Result<jcode_sdk::SessionInfo> {
+fn attach(
+    client: &JcodeClient,
+    resume: Option<&str>,
+    working_dir: Option<String>,
+) -> jcode_sdk::Result<(jcode_sdk::SessionInfo, Option<Vec<String>>)> {
     if let Some(id) = resume {
         // A missing session can mean this is the wrong host. Never replace an
         // explicit resume with a blank session, regardless of the attach error.
-        return client.attach_session(id);
+        return client.attach_session_with_pending_asks(id);
     }
-    client.create_session(working_dir)
+    client.create_session(working_dir).map(|session| (session, None))
 }
 
 fn run(
@@ -345,6 +379,7 @@ fn run(
     // Cloud sessions cache every History snapshot so the next open can paint
     // instantly. Custom endpoints (tests, probes) never touch the disk cache.
     let caching = matches!(config.endpoint, Endpoint::Cloud(_));
+    let requires_serverless = matches!(&config.endpoint, Endpoint::Cloud(account) if !crate::direct::is_direct(account));
     let mut showed_cached = false;
     let emit = move |o: ConnectionOutput| {
         if caching {
@@ -355,13 +390,19 @@ fn run(
                 ConnectionOutput::Event(event @ ApiEvent::Sessions { .. }) => {
                     crate::transcript_cache::store_session_list(event);
                 }
+                ConnectionOutput::StartupSessions(sessions) => {
+                    crate::transcript_cache::store_session_list(&ApiEvent::Sessions {
+                        sessions: sessions.iter().take(SESSION_LIST_LIMIT as usize).cloned().collect(),
+                        workers: Default::default(),
+                    });
+                }
                 _ => {}
             }
         }
         emit(o)
     };
-    if caching && let Some(cached_list) = crate::transcript_cache::load_session_list() {
-        emit(ConnectionOutput::Event(cached_list));
+    if caching && let Some(ApiEvent::Sessions { sessions, .. }) = crate::transcript_cache::load_session_list() {
+        emit(ConnectionOutput::CachedSessions(sessions));
     }
     if caching
         && config.fork_from.is_none()
@@ -380,6 +421,7 @@ fn run(
     // forever (each success resets `attempt`) left the screen blank with no explanation.
     let mut without_history: u32 = 0;
     let mut ever_connected = false;
+    let mut startup_catalog = None;
     loop {
         let started = std::time::Instant::now();
         phase(if attempt == 0 { ConnectionPhase::Connecting } else { ConnectionPhase::Reconnecting { attempt } });
@@ -388,7 +430,9 @@ fn run(
             if let Some(source) = fork_from.as_deref() {
                 // Attach exactly the requested source. Never fall back to a new
                 // empty session when the source no longer exists.
+                startup_progress(caching, StartupStage::Attach, &emit);
                 client.attach_session(source).map_err(classify)?;
+                startup_progress(caching, StartupStage::Fork, &emit);
                 let fork = crate::timing::timed("session fork", || client.fork_session(source)).map_err(|e| {
                     record_error(&e.kind);
                     // A lost response may still have created a fork. Do not
@@ -398,8 +442,16 @@ fn run(
                 target_session = Some(fork.session_id);
                 fork_from = None;
                 let stream = client.events(target_session.as_deref());
-                let session = client.attach_session(target_session.as_deref().unwrap()).map_err(classify)?;
+                startup_progress(caching, StartupStage::Attach, &emit);
+                let session = client.attach_session_with_pending_asks(target_session.as_deref().unwrap()).map_err(classify)?;
                 return Ok((client, session, stream));
+            }
+            if config.restore_recent_on_startup && target_session.is_none() {
+                let sessions = crate::timing::timed("startup sessions", || client.list_sessions()).map_err(classify)?;
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                target_session = crate::startup_sessions::recent(&sessions, now).first().map(|s| s.session_id.clone());
+                startup_catalog = Some(sessions);
             }
             // Subscribe before the attach request. The SDK does not replay
             // pushes, and the reader can receive RuntimeInfo or live content
@@ -408,22 +460,33 @@ fn run(
             // latter truncates a turn joined during attach. A new session has
             // no id yet, so subscribe to this connection until create returns.
             let stream = client.events(target_session.as_deref());
-            let session = if config.fork_from.is_some() {
-                // A fork must never silently become a blank conversation.
-                client.attach_session(target_session.as_deref().unwrap()).map_err(classify)?
-            } else {
-                crate::timing::timed("session attach", || {
-                    attach(&client, target_session.as_deref(), config.working_dir.clone())
-                })
-                .map_err(classify)?
-            };
+            startup_progress(caching, if target_session.is_some() { StartupStage::Attach } else { StartupStage::Create }, &emit);
+            let session = crate::timing::timed("session attach", || {
+                attach(&client, target_session.as_deref(), config.working_dir.clone())
+            }).map_err(classify)?;
             Ok((client, session, stream))
+        }).and_then(|(client, (session, pending_ask_ids), stream)| {
+            if requires_serverless {
+                // Do not trust a launch flag alone. Old companion binaries or a
+                // restored local route must not run a queued prompt on the VM.
+                startup_progress(caching, StartupStage::ValidateRuntime, &emit);
+                let frame = crate::timing::timed("session runtime validation", || {
+                    let frame = client.request(jcode_sdk::ApiRequest::GetRuntimeInfo {
+                        session_id: session.session_id.clone(),
+                    }).map_err(classify)?;
+                    cloud_runtime::require_serverless(&frame.event, &session.session_id)
+                        .map_err(Failure::Fatal)?;
+                    Ok(frame)
+                })?;
+                emit(ConnectionOutput::Event(frame.event));
+            }
+            Ok((client, session, pending_ask_ids, stream))
         });
         if inbox.lock().unwrap().stopped {
             break;
         }
         let last_error: String = match outcome {
-            Ok((client, session, stream)) => {
+            Ok((client, session, pending_ask_ids, stream)) => {
                 crate::timing::stage("session ready", started.elapsed());
                 ever_connected = true;
                 let sid = session.session_id.clone();
@@ -437,13 +500,18 @@ fn run(
                     capabilities: client.capabilities.clone(),
                 }));
                 let busy = session_is_busy(&session.status);
-                emit(ConnectionOutput::Event(ApiEvent::Attached { session, pending_ask_ids: None }));
-                let history_ok = std::cell::Cell::new(false);
-                if session_loop(&history_ok, &client, &sid, busy, &stream, &inbox, &emit, started, std::mem::take(&mut showed_cached)) {
-                    break;
+                emit(ConnectionOutput::Event(ApiEvent::Attached { session, pending_ask_ids }));
+                let catalog_loaded = startup_catalog.is_some();
+                if let Some(sessions) = startup_catalog.take() {
+                    emit(ConnectionOutput::StartupSessions(sessions));
                 }
+                let startup = SnapshotStartup { started, showed_cached: std::mem::take(&mut showed_cached), catalog_loaded };
+                let received_history = match session_loop(&client, &sid, busy, &stream, &inbox, &emit, startup) {
+                    SessionExit::Stopped => break,
+                    SessionExit::Disconnected { received_history } => received_history,
+                };
                 crate::timing::stage("session lost after", started.elapsed());
-                without_history = if history_ok.get() { 0 } else { without_history + 1 };
+                without_history = if received_history { 0 } else { without_history + 1 };
                 if without_history >= MAX_CONNECTIONS_WITHOUT_HISTORY {
                     phase(ConnectionPhase::Failed {
                         reason: "This conversation could not be loaded: the connection dropped every time it was sent. Tap to try again.".into(),
@@ -497,20 +565,29 @@ fn run(
 /// How many times in a row a connection may drop before its history arrives.
 const MAX_CONNECTIONS_WITHOUT_HISTORY: u32 = 3;
 
-/// Pump events and requests until the link drops (false) or stop (true).
+struct SnapshotStartup {
+    started: std::time::Instant,
+    showed_cached: bool,
+    catalog_loaded: bool,
+}
+
+enum SessionExit {
+    Stopped,
+    Disconnected { received_history: bool },
+}
+
+/// Pump events and requests until the link drops or stop is requested.
 /// Requests run on short-lived threads so a slow reply never stalls the
 /// stream; their outcomes come back over `results`.
 fn session_loop(
-    history_ok: &std::cell::Cell<bool>,
     client: &JcodeClient,
     sid: &str,
     attached_busy: bool,
     stream: &jcode_sdk::EventStream,
     inbox: &Mutex<Inbox>,
     emit: &dyn Fn(ConnectionOutput),
-    started: std::time::Instant,
-    showed_cached: bool,
-) -> bool {
+    SnapshotStartup { started, showed_cached, catalog_loaded }: SnapshotStartup,
+) -> SessionExit {
     let (results, outcomes) = mpsc::channel::<ApiEvent>();
     let (snapshots, initial) = mpsc::channel();
     // Attach already pushes RuntimeInfo (routes are ~700 KB). Requesting it
@@ -528,6 +605,9 @@ fn session_loop(
         },
         jcode_sdk::ApiRequest::ListModels { session_id: sid.into() },
     ] {
+        if catalog_loaded && matches!(req, jcode_sdk::ApiRequest::ListSessions { .. }) {
+            continue;
+        }
         let (client, snapshots) = (client.clone(), snapshots.clone());
         let label = format!("initial {}", snapshot_name(&req));
         std::thread::spawn(move || {
@@ -549,6 +629,7 @@ fn session_loop(
     // and the reducer merges them after the history.
     let mut history_superseded = false;
     let mut initial_history_seen = false;
+    let mut received_history = false;
     // Joined a turn already in flight. If the first live content is a delta,
     // its start was never seen and the live message is truncated, so resync
     // from history when the turn ends. Tool events carry their own identity.
@@ -565,7 +646,7 @@ fn session_loop(
                     crate::timing::stage("session history", started.elapsed());
                 }
                 initial_history_seen = true;
-                history_ok.set(true);
+                received_history = true;
                 if history_superseded {
                     if showed_cached {
                         // The screen still shows the cached snapshot. Refetch
@@ -586,7 +667,7 @@ fn session_loop(
             let mut i = inbox.lock().unwrap();
             i.drain();
             if i.stopped {
-                return true;
+                return SessionExit::Stopped;
             }
             (std::mem::take(&mut i.queued), std::mem::take(&mut i.woken))
         };
@@ -610,11 +691,11 @@ fn session_loop(
                 }
                 Ok(false) | Err(TryRecvError::Disconnected) => {
                     crate::timing::stage("wake probe failed", started.elapsed());
-                    return false;
+                    return SessionExit::Disconnected { received_history };
                 }
                 Err(TryRecvError::Empty) if std::time::Instant::now() >= *deadline => {
                     crate::timing::stage("wake probe timed out", started.elapsed());
-                    return false;
+                    return SessionExit::Disconnected { received_history };
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -644,6 +725,7 @@ fn session_loop(
             });
         }
         while let Ok(event) = outcomes.try_recv() {
+            received_history |= matches!(&event, ApiEvent::History { session_id, .. } if session_id == sid);
             emit(ConnectionOutput::Event(event));
         }
         if runtime_info_due.is_some_and(|due| std::time::Instant::now() >= due) {
@@ -662,7 +744,10 @@ fn session_loop(
                     crate::timing::stage("session runtime_info pushed", started.elapsed());
                 }
                 // A streamed History is newer than the initial snapshot.
-                history_superseded |= matches!(&event, ApiEvent::History { .. });
+                if matches!(&event, ApiEvent::History { session_id, .. } if session_id == sid) {
+                    history_superseded = true;
+                    received_history = true;
+                }
                 if is_turn_content(&event) && !std::mem::replace(&mut first_content_seen, true) {
                     // A turn this client started was seen from its start.
                     // Otherwise content that beat the initial snapshot may be
@@ -692,7 +777,7 @@ fn session_loop(
             }
             None if client.is_closed() => {
                 crate::timing::event("stream closed", "link dropped");
-                return false;
+                return SessionExit::Disconnected { received_history };
             }
             None => {}
         }
@@ -759,6 +844,7 @@ impl Request {
             Request::Clear { .. } => "clear",
             Request::ListSessions { .. } => "list_sessions",
             Request::AnswerAsk { .. } => "answer_ask",
+            Request::AccountUsage { .. } => "account_usage",
         }
     }
 }
@@ -768,6 +854,19 @@ impl Request {
 fn execute(client: &JcodeClient, sid: &str, request: Request) -> Option<ApiEvent> {
     use jcode_sdk::ApiRequest as A;
     let s = || sid.to_string();
+    // Core callers can bypass the picker. Reject invalid clips before base64 allocation.
+    if let Request::MessageWithImages { images, .. }
+    | Request::SoftInterruptWithImages { images, .. } = &request
+        && let Err(message) = images
+            .iter()
+            .filter(|i| i.is_video())
+            .try_for_each(SessionImage::validate_attachment)
+    {
+        return Some(ApiEvent::Error {
+            code: jcode_sdk::api::ErrorCode::InvalidRequest,
+            message: message.into(),
+        });
+    }
     // User-authored input must never vanish silently when the link drops.
     let user_input = matches!(
         request,
@@ -776,6 +875,7 @@ fn execute(client: &JcodeClient, sid: &str, request: Request) -> Option<ApiEvent
             | Request::SoftInterrupt { .. }
             | Request::SoftInterruptWithImages { .. }
     );
+    let usage_request = matches!(request, Request::AccountUsage { .. });
     let wire = |images: Vec<SessionImage>| images.iter().map(SessionImage::wire).collect::<Vec<_>>();
     let result = match request {
         Request::Message { content, .. } => client.send_message(sid, &content, vec![], None).map(|_| None),
@@ -806,6 +906,13 @@ fn execute(client: &JcodeClient, sid: &str, request: Request) -> Option<ApiEvent
         Request::RenameSession { title, .. } => client.rename_session(sid, title).map(|_| None),
         Request::Clear { .. } => client.clear(sid).map(|_| None),
         Request::AnswerAsk { request_id, response, .. } => client.respond_to_ask(sid, &request_id, response).map(|_| None),
+        Request::AccountUsage { .. } => client
+            .request(A::RuntimeCommand {
+                session_id: s(),
+                command: jcode_sdk::RuntimeCommand::Usage,
+                args: vec![],
+            })
+            .map(|f| Some(f.event)),
         Request::ListSessions { .. } => client
             .list_sessions_limited(SESSION_LIST_LIMIT)
             .map(|sessions| Some(ApiEvent::Sessions { sessions, workers: Default::default() })),
@@ -814,6 +921,8 @@ fn execute(client: &JcodeClient, sid: &str, request: Request) -> Option<ApiEvent
         record_error(&e.kind);
     }
     match result {
+        // An optional usage lookup must never replace the turn error (or trigger another lookup).
+        Ok(Some(ApiEvent::Error { .. })) | Err(_) if usage_request => None,
         Ok(event) => event,
         Err(e) if e.kind == ErrorKind::Disconnected && !user_input => None,
         Err(e) if user_input => Some(ApiEvent::Error {
@@ -833,15 +942,33 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     #[test]
+    fn startup_progress_is_stage_specific_and_cloud_only() {
+        for (stage, expected) in [
+            (StartupStage::Attach, "Reopening your Jcode session…"),
+            (StartupStage::Create, "Creating your Jcode session…"),
+            (StartupStage::Fork, "Forking your Jcode session…"),
+            (StartupStage::ValidateRuntime, "Checking the Jcode serverless runtime…"),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            startup_progress(false, stage, &|output| tx.send(output).unwrap());
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            startup_progress(true, stage, &|output| tx.send(output).unwrap());
+            assert!(matches!(rx.try_recv().unwrap(),
+                ConnectionOutput::Phase(ConnectionPhase::Provisioning { message }) if message == expected));
+        }
+    }
+
+    #[test]
     fn error_diagnostics_use_only_kind_and_preserve_retry_policy() {
         let private = "private server address and user content";
-        for kind in [ErrorKind::Timeout, ErrorKind::Transport, ErrorKind::Protocol, ErrorKind::Disconnected] {
+        for kind in [ErrorKind::Timeout, ErrorKind::Transport, ErrorKind::Protocol, ErrorKind::Disconnected, ErrorKind::StartupTimeout] {
             let label = error_event(&kind);
             assert!(label.starts_with("connection error "));
             assert!(!label.contains(private));
             assert!(matches!(classify(jcode_sdk::Error::new(kind, private)), Failure::Retry(message) if message == private));
         }
-        for kind in [ErrorKind::CloudAuth, ErrorKind::CloudNotEntitled, ErrorKind::HostKeyMismatch] {
+        for kind in [ErrorKind::CloudAuth, ErrorKind::CloudNotEntitled, ErrorKind::HostKeyMismatch,
+            ErrorKind::StartupFailed, ErrorKind::LaunchFailed, ErrorKind::JcodeNotFound] {
             assert!(matches!(classify(jcode_sdk::Error::new(kind, private)), Failure::Fatal(message) if message == private));
         }
         assert!(matches!(classify(jcode_sdk::Error::new(ErrorKind::Cancelled, private)), Failure::Stopped));
@@ -878,6 +1005,158 @@ mod tests {
         // Round-trip through the real frame type so the fake stays honest.
         let frame: ServerFrame = serde_json::from_value(v).unwrap();
         writeln!(w, "{}", serde_json::to_string(&frame).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn video_and_photo_reach_direct_and_queued_sdk_requests_unchanged() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+            for expected in ["hello", "send_message", "soft_interrupt"] {
+                let req: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                assert_eq!(req["req"], expected);
+                if expected == "hello" {
+                    reply(
+                        &mut socket,
+                        req["id"].as_u64(),
+                        json!({"ev":"hello_ok", "version":API_VERSION_MAJOR, "server":"fixture"}),
+                    );
+                    continue;
+                }
+                assert_eq!(req["session_id"], "chat");
+                assert_eq!(
+                    req["images"],
+                    json!([
+                        ["video/mp4", "AAAAGGZ0eXBpc29tAAAAAGlzb21tcDQy"],
+                        ["image/png", "AQID"]
+                    ])
+                );
+                if expected == "soft_interrupt" {
+                    reply(
+                        &mut socket,
+                        req["id"].as_u64(),
+                        json!({"ev":"message_accepted", "session_id":"chat"}),
+                    );
+                }
+            }
+        });
+        let client = JcodeClient::connect_with(
+            Box::new(Tcp(stream)),
+            ConnectOptions {
+                ensure_runtime: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let images = vec![
+            SessionImage::new("video/mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp42".to_vec()),
+            SessionImage::new("image/png", vec![1, 2, 3]),
+        ];
+        assert!(matches!(
+            execute(
+                &client,
+                "chat",
+                Request::MessageWithImages {
+                    id: 0,
+                    content: "must not send".into(),
+                    images: vec![SessionImage::new("video/mp4", vec![0])],
+                }
+            ),
+            Some(ApiEvent::Error {
+                code: jcode_sdk::api::ErrorCode::InvalidRequest,
+                ..
+            })
+        ));
+        assert!(
+            execute(
+                &client,
+                "chat",
+                Request::MessageWithImages {
+                    id: 1,
+                    content: "watch".into(),
+                    images: images.clone(),
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            execute(
+                &client,
+                "chat",
+                Request::SoftInterruptWithImages {
+                    id: 2,
+                    content: "compare".into(),
+                    images,
+                    urgent: false,
+                }
+            )
+            .is_none()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn startup_catalog_selects_before_create_and_follows_attached() {
+        for existing in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (shutdown, socket) = mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                shutdown.send(s.try_clone().unwrap()).unwrap();
+                let mut w = s.try_clone().unwrap();
+                let mut listed = false;
+                for line in BufReader::new(s).lines().map_while(Result::ok) {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let id = req["id"].as_u64();
+                    match req["req"].as_str().unwrap() {
+                        "hello" => reply(&mut w, id, json!({"ev":"hello_ok","version":API_VERSION_MAJOR,"server":"fake"})),
+                        "list_sessions" => {
+                            assert!(!listed && req["limit"].is_null());
+                            listed = true;
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+                            let rows = if existing { json!([{ "session_id":"recent", "status":"idle", "updated_at_ms": now }]) } else { json!([]) };
+                            reply(&mut w, id, json!({"ev":"sessions","sessions":rows}));
+                        }
+                        action @ ("attach_session" | "create_session") => {
+                            assert!(listed);
+                            assert_eq!(action, if existing { "attach_session" } else { "create_session" });
+                            if existing { assert_eq!(req["session_id"], "recent"); }
+                            reply(&mut w, id, json!({
+                                "ev": "attached",
+                                "session": {"session_id": if existing { "recent" } else { "fresh" }, "status": "idle"},
+                                "pending_ask_ids": existing.then_some(["ask-in-progress"]),
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let mut config = Config::custom(Arc::new(move || Ok(Box::new(Tcp(TcpStream::connect(addr).unwrap())))));
+            config.restore_recent_on_startup = true;
+            let (conn, rx) = Connection::start_with_channel(config, None);
+            let mut attached = false;
+            loop {
+                let output = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                if let ConnectionOutput::Event(ApiEvent::Attached { pending_ask_ids, .. }) = &output {
+                    assert_eq!(*pending_ask_ids, existing.then(|| vec!["ask-in-progress".to_string()]));
+                    attached = true;
+                }
+                if let Some(rows) = output.live_sessions() {
+                    assert!(attached);
+                    assert_eq!(rows.len(), usize::from(existing));
+                    break;
+                }
+            }
+            conn.stop();
+            socket.recv().unwrap().shutdown(std::net::Shutdown::Both).unwrap();
+            server.join().unwrap();
+        }
     }
 
     #[test]
@@ -925,7 +1204,9 @@ mod tests {
                 assert_eq!(failure.kind, ErrorKind::Harness(expected));
                 assert_eq!(failure.message, "Cannot resume on this host");
             } else {
-                assert_eq!(result.unwrap().session_id, "fresh");
+                let (session, pending_asks) = result.unwrap();
+                assert_eq!(session.session_id, "fresh");
+                assert!(pending_asks.is_none());
             }
             shutdown.shutdown(std::net::Shutdown::Both).unwrap();
             server.join().unwrap();
@@ -1220,6 +1501,8 @@ mod tests {
         let mut status_seen = false;
         let mut history_released = false;
         while let Ok(o) = rx.recv_timeout(Duration::from_secs(5)) {
+            assert!(!matches!(&o, ConnectionOutput::Phase(ConnectionPhase::Provisioning { .. })),
+                "custom endpoints must not emit cloud provisioning progress");
             let history = matches!(&o, ConnectionOutput::Event(ApiEvent::History { .. }));
             runtime_seen |= matches!(&o, ConnectionOutput::Event(ApiEvent::RuntimeInfo { .. }));
             status_seen |= matches!(&o, ConnectionOutput::Event(ApiEvent::SessionStatus { .. }));

@@ -181,8 +181,7 @@ fn main() {
         pump(&rx, &mut state, Duration::from_secs(20), |s| !s.is_processing);
     }
 
-    let (mut conn, mut rx) = (conn, rx);
-    let _ = (&conn, &rx);
+    let mut conn = conn;
     if let Ok(ask) = std::env::var("JCODE_PROBE_ASK_PROMPT") {
         use jcode_mobile_core::jcode_sdk::{AskAnswer, AskResponse};
         // 1. The card arrives and the turn parks on it.
@@ -199,7 +198,7 @@ fn main() {
         if let Some(a) = s2.pending_asks.first().cloned() {
             let answer = AskAnswer { selected: vec!["Red".into()], other: Some("typed note".into()), ..Default::default() };
             s2.apply_intent(LocalIntent::AskAnswered(a.request_id.clone()));
-            c2.send(|id| Request::AnswerAsk { id, request_id: a.request_id, response: AskResponse { answers: Some(vec![answer]) } });
+            c2.send(|id| Request::AnswerAsk { id, request_id: a.request_id, response: AskResponse { answers: Some(vec![answer]), revision: a.revision, ..Default::default() } });
         }
         let t = Instant::now();
         let resumed = pump(&r2, &mut s2, Duration::from_secs(30), |s| !s.is_processing && last_assistant(s).contains("pong"));
@@ -210,13 +209,13 @@ fn main() {
         c2.send(|id| Request::Message { id, content: ask });
         let carded = pump(&r2, &mut s2, Duration::from_secs(20), |s| !s.pending_asks.is_empty());
         if let Some(a) = s2.pending_asks.first().cloned() {
-            c2.send(|id| Request::AnswerAsk { id, request_id: a.request_id, response: AskResponse::default() });
+            c2.send(|id| Request::AnswerAsk { id, request_id: a.request_id, response: AskResponse { revision: a.revision, ..Default::default() } });
         }
         let t = Instant::now();
         let done = pump(&r2, &mut s2, Duration::from_secs(30), |s| s.pending_asks.is_empty() && !s.is_processing);
         let tool = s2.transcript.iter().rev().flat_map(|e| e.tool_calls.iter()).find(|t| t.name == "ask").map(|t| t.output.chars().take(80).collect::<String>());
         println!("ASK decline card={carded} unparked={done} in {:?} tool={tool:?}", t.elapsed());
-        (conn, rx, state) = (c2, r2, s2);
+        conn = c2;
     }
 
     // Reopen: a second connection resuming the same session must show its history.

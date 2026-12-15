@@ -112,6 +112,19 @@ pub enum ConnectionPhase {
 pub enum ConnectionOutput {
     Phase(ConnectionPhase),
     Event(ApiEvent),
+    /// Disk replay can paint the sidebar but cannot authorize startup discovery.
+    CachedSessions(Vec<jcode_sdk::SessionInfo>),
+    /// Complete live catalog from implicit startup, delivered after its attach.
+    StartupSessions(Vec<jcode_sdk::SessionInfo>),
+}
+
+impl ConnectionOutput {
+    pub fn live_sessions(&self) -> Option<&[jcode_sdk::SessionInfo]> {
+        match self {
+            Self::StartupSessions(sessions) => Some(sessions),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +174,7 @@ enum AssistantPhase {
     Tools,
 }
 
-/// An inline prompt or assistant image: encoded bytes plus their media type.
+/// An image or video attachment. The SDK calls both `images` on the wire.
 /// `id` is a content hash, stable across clones, for UI decode caches.
 #[derive(Clone, PartialEq)]
 pub struct SessionImage {
@@ -177,8 +190,11 @@ impl std::fmt::Debug for SessionImage {
     }
 }
 
-/// Largest attachment accepted or decoded, to bound memory on the phone.
+/// Bound reads and decoding on the phone. Computer sync has a smaller total.
 pub const MAX_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+pub const MAX_VIDEO_BYTES: usize = 16 * 1024 * 1024;
+pub const VIDEO_TOO_LARGE: &str = "Video exceeds 16 MiB. Trim it first.";
+pub const INVALID_VIDEO: &str = "Choose a readable MP4, MOV or WebM video.";
 
 impl SessionImage {
     pub fn new(media_type: impl Into<String>, bytes: Vec<u8>) -> Self {
@@ -188,7 +204,45 @@ impl SessionImage {
         Self { id: hash.finish(), media_type: media_type.into(), bytes: std::sync::Arc::new(bytes) }
     }
 
-    /// `(media type, base64)` as the harness API carries images.
+    pub fn is_video(&self) -> bool {
+        self.media_type.starts_with("video/")
+    }
+
+    pub fn byte_limit(media_type: &str) -> usize {
+        if media_type.starts_with("video/") {
+            MAX_VIDEO_BYTES
+        } else {
+            MAX_IMAGE_BYTES
+        }
+    }
+
+    /// Match the server's container checks without transcoding the original clip.
+    pub fn validate_attachment(&self) -> Result<(), &'static str> {
+        let bytes = self.bytes.as_slice();
+        if self.is_video() && bytes.len() > MAX_VIDEO_BYTES {
+            return Err(VIDEO_TOO_LARGE);
+        }
+        match self.media_type.as_str() {
+            "image/jpeg" | "image/png" | "image/webp" | "image/gif"
+                if !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES =>
+            {
+                Ok(())
+            }
+            "video/mp4" | "video/quicktime"
+                if matches!(
+                    bytes.get(4..8),
+                    Some(b"ftyp" | b"moov" | b"wide" | b"mdat" | b"free")
+                ) =>
+            {
+                Ok(())
+            }
+            "video/webm" if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) => Ok(()),
+            _ if self.is_video() => Err(INVALID_VIDEO),
+            _ => Err("Choose a readable JPEG, PNG, WebP or GIF photo."),
+        }
+    }
+
+    /// `(media type, base64)` as the harness API carries attachments.
     pub fn wire(&self) -> (String, String) {
         use base64::Engine as _;
         (self.media_type.clone(), base64::engine::general_purpose::STANDARD.encode(&*self.bytes))
@@ -196,11 +250,15 @@ impl SessionImage {
 
     fn from_wire(media_type: &str, data: &str) -> Option<Self> {
         use base64::Engine as _;
-        if data.len() / 4 * 3 > MAX_IMAGE_BYTES {
+        if data.len() > Self::byte_limit(media_type).div_ceil(3) * 4 {
             return None;
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(data.trim()).ok()?;
-        Some(Self::new(media_type, bytes))
+        let attachment = Self::new(media_type, bytes);
+        if attachment.is_video() {
+            attachment.validate_attachment().ok()?;
+        }
+        Some(attachment)
     }
 }
 
@@ -346,6 +404,7 @@ pub struct Alert {
 pub struct PendingAsk {
     pub request_id: String,
     pub tool_call_id: String,
+    pub revision: Option<u64>,
     /// An approval for a tool call rather than a question the model asked.
     pub approval: bool,
     pub questions: Vec<jcode_sdk::AskQuestion>,
@@ -382,6 +441,8 @@ pub struct SessionState {
     pub auth_method: Option<String>,
     /// OAuth account the daemon's account router picked for this session.
     pub account_label: Option<String>,
+    /// Masked email supplied by the serving daemon, never the Cloud login.
+    pub account_masked_email: Option<String>,
     /// Session directory on the cloud VM.
     pub working_dir: Option<String>,
     pub server_version: Option<String>,
@@ -392,6 +453,10 @@ pub struct SessionState {
     pub status_detail: Option<String>,
     pub server_phase: Option<String>,
     pub error_banner: Option<String>,
+    /// Account router usage, fetched after a rate/usage limit error.
+    pub account_usage: Vec<crate::account_usage::AccountUsageRow>,
+    /// Set when the shell should request `usage` from the daemon. Take it.
+    pub account_usage_wanted: bool,
     pub notices: Vec<Notice>,
     pub pending_interrupts: Vec<String>,
     /// System notifications for the shell to post (drain after `apply`).
@@ -431,6 +496,7 @@ impl Default for SessionState {
             reasoning_effort: None,
             auth_method: None,
             account_label: None,
+            account_masked_email: None,
             server_version: None,
             capabilities: vec![],
             token_input: 0,
@@ -438,6 +504,8 @@ impl Default for SessionState {
             status_detail: None,
             server_phase: None,
             error_banner: None,
+            account_usage: vec![],
+            account_usage_wanted: false,
             notices: vec![],
             pending_interrupts: vec![],
             alerts: vec![],
@@ -521,6 +589,7 @@ impl SessionState {
                 self.transcript.push(e);
                 self.is_processing = true;
                 self.error_banner = None;
+                self.account_usage.clear();
             }
             LocalIntent::UserQueuedInterrupt(text) => {
                 let mut e = self.entry(Role::User, text.clone());
@@ -536,7 +605,10 @@ impl SessionState {
                 self.pending_interrupts.clear();
             }
             LocalIntent::AskAnswered(request_id) => self.pending_asks.retain(|a| a.request_id != request_id),
-            LocalIntent::DismissError => self.error_banner = None,
+            LocalIntent::DismissError => {
+                self.error_banner = None;
+                self.account_usage.clear();
+            }
             LocalIntent::DismissNotice(id) => self.notices.retain(|n| n.id != id),
             LocalIntent::ClearedConversation => {
                 self.transcript.clear();
@@ -556,6 +628,9 @@ impl SessionState {
         match output {
             ConnectionOutput::Phase(p) => self.apply_phase(p),
             ConnectionOutput::Event(e) => self.apply_event(e),
+            ConnectionOutput::CachedSessions(sessions) | ConnectionOutput::StartupSessions(sessions) => {
+                self.apply_event(ApiEvent::Sessions { sessions, workers: Default::default() })
+            }
         }
     }
 
@@ -576,6 +651,23 @@ impl SessionState {
             }
             ConnectionPhase::Connecting | ConnectionPhase::Provisioning { .. } => {}
         }
+    }
+
+    /// Rate limits show the account router so the user can see what is left.
+    fn want_usage_for(&mut self, message: &str) {
+        if crate::account_usage::is_rate_limit(message) {
+            self.account_usage_wanted = true;
+        } else {
+            self.account_usage.clear();
+        }
+    }
+
+    /// The account the router picked for this session, for highlighting.
+    pub fn is_active_account(&self, row: &crate::account_usage::AccountUsageRow) -> bool {
+        let provider = self.provider_name.as_deref().unwrap_or_default().to_ascii_lowercase();
+        let same_provider = provider.contains(row.provider) || (row.provider == "anthropic" && provider.contains("claude"));
+        same_provider && self.auth_method.as_deref() != Some("api_key") && (self.account_label.as_deref() == Some(row.label.as_str())
+            || self.account_masked_email.as_deref() == Some(row.name.as_str()))
     }
 
     fn alert(&mut self, body: impl Into<String>) {
@@ -625,6 +717,7 @@ impl SessionState {
                     self.todo_state = None;
                     self.history_loaded = false;
                     self.pending_asks.clear();
+                    self.account_masked_email = None;
                 }
                 if let Some(ids) = pending_ask_ids {
                     self.pending_asks.retain(|a| ids.contains(&a.request_id));
@@ -709,10 +802,10 @@ impl SessionState {
                     e.tool_calls.push(self::ToolCall::new(call_id, name, ToolStatus::Running))
                 }),
             },
-            AskRequest { session_id, request_id, tool_call_id, questions, kind } => {
+            AskRequest { session_id, request_id, tool_call_id, questions, kind, revision, .. } => {
                 if self.session_id.as_deref().is_none_or(|s| s == session_id) {
                     self.pending_asks.retain(|a| a.request_id != request_id);
-                    self.pending_asks.push(PendingAsk { request_id, tool_call_id, approval: !kind.is_question(), questions });
+                    self.pending_asks.push(PendingAsk { request_id, tool_call_id, revision, approval: !kind.is_question(), questions });
                 }
             }
             ToolDone { call_id, name, output, error, .. } => {
@@ -768,22 +861,34 @@ impl SessionState {
                 match reason {
                     TurnStopReason::Interrupted => self.notice(NoticeKind::Info, "Interrupted"),
                     _ => {
-                        self.error_banner =
-                            Some(if message.is_empty() { "The turn stopped".into() } else { message })
+                        let message = if message.is_empty() { "The turn stopped".into() } else { message };
+                        self.want_usage_for(&message);
+                        self.error_banner = Some(message)
                     }
                 }
             }
             Error { message, .. } => {
                 self.turn_over();
                 self.alert(format!("Error: {message}"));
+                self.want_usage_for(&message);
                 self.error_banner = Some(message);
             }
-            RuntimeInfo { provider, model, reasoning_effort, auth_method, account_label, routes, .. } => {
+            RuntimeCommandResult { command: jcode_sdk::RuntimeCommand::Usage, data, session_id, .. }
+                if self.session_id.as_deref() == Some(session_id.as_str()) && self.error_banner.as_deref().is_some_and(crate::account_usage::is_rate_limit) =>
+            {
+                self.account_usage = crate::account_usage::parse(&data);
+            }
+            RuntimeInfo { provider, model, reasoning_effort, auth_method, account_label, account_masked_email, routes, .. } => {
                 if !routes.is_empty() {
                     self.routes = routes;
                 }
                 // Identity events are authoritative snapshots: an absent
                 // account means the route has none (API key, or no OAuth).
+                self.account_masked_email = if auth_method.as_deref() == Some("api_key") {
+                    None
+                } else {
+                    account_masked_email
+                };
                 self.auth_method = auth_method;
                 self.account_label = account_label;
                 if provider.is_some() {
@@ -796,7 +901,12 @@ impl SessionState {
                     self.reasoning_effort = reasoning_effort;
                 }
             }
-            ModelInfo { provider, model, reasoning_effort, auth_method, account_label, .. } => {
+            ModelInfo { provider, model, reasoning_effort, auth_method, account_label, account_masked_email, .. } => {
+                self.account_masked_email = if auth_method.as_deref() == Some("api_key") {
+                    None
+                } else {
+                    account_masked_email
+                };
                 self.auth_method = auth_method;
                 self.account_label = account_label;
                 if provider.is_some() {
@@ -1095,6 +1205,57 @@ fn fill_name(t: &mut ToolCall, name: String) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn cached_sessions_update_sidebar_but_never_seed_startup() {
+        let sessions = vec![serde_json::from_value(serde_json::json!({"session_id":"cached", "status":"idle"})).unwrap()];
+        let replay = ConnectionOutput::CachedSessions(sessions.clone());
+        assert!(replay.live_sessions().is_none());
+        let mut state = SessionState::default();
+        state.apply(replay);
+        assert_eq!(state.session_list, sessions);
+        let live = ConnectionOutput::Event(ApiEvent::Sessions { sessions: vec![], workers: Default::default() });
+        assert!(live.live_sessions().is_none());
+        state.apply(live);
+        assert!(state.session_list.is_empty());
+        let startup = ConnectionOutput::StartupSessions(sessions.clone());
+        assert_eq!(startup.live_sessions(), Some(sessions.as_slice()));
+        state.apply(startup);
+        assert_eq!(state.session_list, sessions);
+    }
+    #[test]
+    fn labels_masked_identity_tracks_serving_account_and_clears_for_old_servers() {
+        let mut state = super::SessionState::default();
+        for event_type in ["runtime_info", "model_info"] {
+            let mut value = serde_json::json!({
+                "ev": event_type, "session_id": "s", "provider": "anthropic", "model": "m",
+                "auth_method": "oauth", "account_label": "otter", "routes": [],
+                "account_masked_email": "j***1@example.com",
+            });
+            let event = serde_json::from_value(value.clone()).unwrap();
+            ev(&mut state, event);
+            assert_eq!(state.account_masked_email.as_deref(), Some("j***1@example.com"));
+            value["account_masked_email"] = serde_json::json!("w***k@example.com");
+            ev(&mut state, serde_json::from_value(value.clone()).unwrap());
+            assert_eq!(state.account_masked_email.as_deref(), Some("w***k@example.com"));
+            value.as_object_mut().unwrap().remove("account_masked_email");
+            ev(&mut state, serde_json::from_value(value.clone()).unwrap());
+            assert!(state.account_masked_email.is_none());
+            value["account_masked_email"] = serde_json::json!("j***1@example.com");
+            value["auth_method"] = serde_json::json!("api_key");
+            ev(&mut state, serde_json::from_value(value).unwrap());
+            assert!(state.account_masked_email.is_none());
+        }
+    }
+
+    #[test]
+    fn labels_masked_identity_clears_on_session_change() {
+        let mut state = SessionState::default();
+        state.session_id = Some("previous".into());
+        state.account_masked_email = Some("p***s@example.com".into());
+        attach_running(&mut state);
+        assert!(state.account_masked_email.is_none());
+    }
+
+    #[test]
     fn synced_wire_preserves_flattened_tools_and_sequence_gaps() {
         // Matches desktop wire_messages_keep_visible_text_and_skip_hidden:
         // reasoning-only stored message 1 produces no wire row.
@@ -1171,9 +1332,9 @@ mod tests {
             {"seq":4,"role":"assistant","text":"**done**"}
         ])).unwrap();
         let mut synced = synced_transcript_entries(messages);
-        let tool = |id: &str, output: &str| HistoryMessage { attachments: vec![], timestamp_ms: None,
+        let tool = |id: &str, output: &str| HistoryMessage { ask: None, author: None, memory: None, attachments: vec![], timestamp_ms: None,
             response_stats: None, role: "tool".into(), content: output.into(),
-            tool: Some(jcode_sdk::HistoryTool { ask: None, codemode: None, duration_ms: None, id: id.into(), name: "bash".into(),
+            tool: Some(jcode_sdk::HistoryTool { ask_receipt: false, is_error: false, ask: None, codemode: None, duration_ms: None, id: id.into(), name: "bash".into(),
                 input: serde_json::json!({"command":"ls"}) }),
         };
         let mut cloud = SessionState::default();
@@ -1261,7 +1422,7 @@ mod tests {
     #[test]
     fn fresh_history_skips_tail_indexes_but_live_reconciliation_keeps_them() {
         let mut tool = hm("tool", "output");
-        tool.tool = Some(jcode_sdk::HistoryTool { ask: None, codemode: None, duration_ms: None,
+        tool.tool = Some(jcode_sdk::HistoryTool { ask_receipt: false, is_error: false, ask: None, codemode: None, duration_ms: None,
             id: "call-1".into(), name: "bash".into(), input: serde_json::json!({"command":"pwd"}),
         });
         let messages = vec![hm("user", "prompt"), hm("assistant", &"answer".repeat(65536)), tool];
@@ -1316,7 +1477,7 @@ mod tests {
             let text = "界 answer **markup**".repeat(512);
             let ptr = text.as_ptr();
             let mut state = SessionState::default();
-            state.apply_history(sid(), vec![HistoryMessage { attachments: vec![], timestamp_ms: None,
+            state.apply_history(sid(), vec![HistoryMessage { ask: None, author: None, memory: None, attachments: vec![], timestamp_ms: None,
                 response_stats: None, role: role.into(), content: text, tool: None
             }], vec![]);
             assert_eq!(state.transcript[0].text.as_ptr(), ptr);
@@ -1343,7 +1504,7 @@ mod tests {
             let mut new = Duration::ZERO;
             for _ in 0..20 {
                 // Incoming message creation is outside both timed sections.
-                let messages: Vec<_> = (0..250).map(|_| HistoryMessage { attachments: vec![], timestamp_ms: None,
+                let messages: Vec<_> = (0..250).map(|_| HistoryMessage { ask: None, author: None, memory: None, attachments: vec![], timestamp_ms: None,
                     response_stats: None, role: "assistant".into(), content: template.clone(), tool: None
                 }).collect();
                 let start = Instant::now();
@@ -1368,7 +1529,7 @@ mod tests {
     fn attached_history_decodes_reasoning_and_preserves_answer_markdown() {
         let mut s = SessionState::default();
         let content = "*\u{2063}\\*\\*Adding TODO initialization\\*\\*\u{2063}*  \n\n*\u{2063}Checking `path` and C:\\work\u{2063}*  \n\nThe **answer** keeps \\*literal\\* markup.";
-        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage { attachments: vec![], timestamp_ms: None,
+        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage { ask: None, author: None, memory: None, attachments: vec![], timestamp_ms: None,
             response_stats: None, role: "assistant".into(), content: content.into(), tool: None
         }], images: vec![] });
         assert_eq!(s.transcript[0].reasoning, "**Adding TODO initialization**\n\nChecking `path` and C:\\work");
@@ -1391,7 +1552,7 @@ mod tests {
     fn user_history_is_not_interpreted_as_reasoning() {
         let mut s = SessionState::default();
         let content = "*\u{2063}literal\u{2063}*";
-        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage { attachments: vec![], timestamp_ms: None,
+        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage { ask: None, author: None, memory: None, attachments: vec![], timestamp_ms: None,
             response_stats: None, role: "user".into(), content: content.into(), tool: None
         }], images: vec![] });
         assert_eq!(s.transcript[0].text, content);
@@ -1413,9 +1574,9 @@ mod tests {
         let mut s = SessionState::default();
         s.apply_intent(LocalIntent::UserSentMessage("first".into()));
         ev(&mut s, E::TextDelta { session_id: sid(), text: "Old result".into(), message_id: None });
-        ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
+        ev(&mut s, E::TurnDone { success: None, stop_reason: None, session_id: sid(), pending_soft_interrupts: None });
         s.apply_intent(LocalIntent::UserSentMessage("second".into()));
-        ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
+        ev(&mut s, E::TurnDone { success: None, stop_reason: None, session_id: sid(), pending_soft_interrupts: None });
         assert_eq!(s.alerts[1].body, "Finished without a text response");
     }
 
@@ -1425,7 +1586,7 @@ mod tests {
         s.apply_intent(LocalIntent::UserSentMessage("first".into()));
         ev(&mut s, E::TextDelta { session_id: sid(), text: "Current result".into(), message_id: None });
         s.apply_intent(LocalIntent::UserQueuedInterrupt("next".into()));
-        ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
+        ev(&mut s, E::TurnDone { success: None, stop_reason: None, session_id: sid(), pending_soft_interrupts: None });
         assert_eq!(s.alerts[0].body, "Current result");
     }
 
@@ -1449,8 +1610,8 @@ mod tests {
         ev(&mut s, E::TextDelta { session_id: sid(), text: "lo".into(), message_id: None });
         ev(&mut s, E::ToolStart { session_id: sid(), call_id: "t1".into(), name: "bash".into() });
         ev(&mut s, E::ToolInputDelta { session_id: sid(), call_id: "t1".into(), delta: "ls".into() });
-        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "ok".into(), error: None });
-        ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
+        ev(&mut s, E::ToolDone { memory: None, ask: None, codemode: None, session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "ok".into(), error: None });
+        ev(&mut s, E::TurnDone { success: None, stop_reason: None, session_id: sid(), pending_soft_interrupts: None });
         assert_eq!(s.transcript.len(), 3);
         let a = &s.transcript[1];
         assert_eq!(a.text, "Hello");
@@ -1461,7 +1622,7 @@ mod tests {
         assert!(!s.is_processing);
         assert_eq!(s.alerts.len(), 1);
         assert_eq!(s.alerts[0].body, "Hello");
-        ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
+        ev(&mut s, E::TurnDone { success: None, stop_reason: None, session_id: sid(), pending_soft_interrupts: None });
         assert_eq!(s.alerts.len(), 1, "idle TurnDone must not re-alert");
     }
 
@@ -1494,7 +1655,7 @@ mod tests {
         reasoning(&mut s, "third");
         assert_eq!(s.transcript.len(), 4);
         text(&mut s, "final");
-        ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
+        ev(&mut s, E::TurnDone { success: None, stop_reason: None, session_id: sid(), pending_soft_interrupts: None });
         assert_eq!(s.transcript[4].text, "final");
         assert!(s.transcript.iter().all(|e| !e.is_streaming));
     }
@@ -1518,7 +1679,7 @@ mod tests {
         ev(&mut s, E::ToolInputDelta { session_id: sid(), call_id: "old".into(), delta: "draft".into() });
         ev(&mut s, E::ToolCall { session_id: sid(), call_id: "old".into(), name: "bash".into(), input: serde_json::json!({"command": "ls"}) });
         ev(&mut s, E::ToolExec { session_id: sid(), call_id: "old".into(), name: "bash".into() });
-        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "old".into(), name: "bash".into(), output: "failed output".into(), error: Some("failure".into()) });
+        ev(&mut s, E::ToolDone { memory: None, ask: None, codemode: None, session_id: sid(), call_id: "old".into(), name: "bash".into(), output: "failed output".into(), error: Some("failure".into()) });
         text(&mut s, " continued");
         assert_eq!(s.transcript.len(), len);
         assert_eq!(s.transcript.last().unwrap().id, current_id);
@@ -1564,7 +1725,7 @@ mod tests {
         assert!(!s.transcript[0].is_streaming);
         assert_eq!(s.transcript[1].tool_calls.len(), 2);
         reasoning(&mut s, "after");
-        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "one".into(), name: "bash".into(), output: "ok".into(), error: None });
+        ev(&mut s, E::ToolDone { memory: None, ask: None, codemode: None, session_id: sid(), call_id: "one".into(), name: "bash".into(), output: "ok".into(), error: None });
         assert!(s.is_reasoning, "old tool completion is not a new phase");
         assert_eq!(s.transcript.len(), 3);
         assert_eq!(s.transcript[2].reasoning, "after");
@@ -1577,7 +1738,7 @@ mod tests {
             E::ToolInputDelta { session_id: sid(), call_id: "t".into(), delta: "input".into() },
             E::ToolCall { session_id: sid(), call_id: "t".into(), name: "bash".into(), input: serde_json::json!("input") },
             E::ToolExec { session_id: sid(), call_id: "t".into(), name: "bash".into() },
-            E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "t".into(), name: "bash".into(), output: "done".into(), error: None },
+            E::ToolDone { memory: None, ask: None, codemode: None, session_id: sid(), call_id: "t".into(), name: "bash".into(), output: "done".into(), error: None },
         ] {
             let mut s = SessionState::default();
             text(&mut s, "before");
@@ -1601,7 +1762,7 @@ mod tests {
         assert!(!s.is_reasoning);
         assert_eq!(s.transcript.len(), 3);
         assert!(s.transcript.iter().all(|e| !e.is_streaming));
-        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage { attachments: vec![], timestamp_ms: None,
+        ev(&mut s, E::History { session_id: sid(), messages: vec![HistoryMessage { ask: None, author: None, memory: None, attachments: vec![], timestamp_ms: None,
             response_stats: None, role: "assistant".into(), content: "persisted answer".into(), tool: None
         }], images: vec![] });
         assert_eq!(s.transcript.len(), 1);
@@ -1618,7 +1779,7 @@ mod tests {
         ev(&mut s, E::ToolStart { session_id: sid(), call_id: "t1".into(), name: "bash".into() });
         ev(&mut s, E::ToolExec { session_id: sid(), call_id: "t1".into(), name: "bash".into() });
         ev(&mut s, E::TextDone { session_id: sid(), message_id: None });
-        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "hi".into(), error: None });
+        ev(&mut s, E::ToolDone { memory: None, ask: None, codemode: None, session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "hi".into(), error: None });
         ev(&mut s, E::TextDelta { session_id: sid(), text: "ok".into(), message_id: None });
         let tools: Vec<_> = s.transcript.iter().flat_map(|e| &e.tool_calls).collect();
         assert_eq!(tools.len(), 1);
@@ -1627,7 +1788,7 @@ mod tests {
     }
 
     fn hm(role: &str, content: &str) -> HistoryMessage {
-        HistoryMessage { attachments: vec![], timestamp_ms: None, response_stats: None, role: role.into(), content: content.into(), tool: None }
+        HistoryMessage { ask: None, author: None, memory: None, attachments: vec![], timestamp_ms: None, response_stats: None, role: role.into(), content: content.into(), tool: None }
     }
 
     fn attach_running(s: &mut SessionState) {
@@ -1664,7 +1825,7 @@ mod tests {
         });
         assert_eq!(s.transcript.len(), 4);
         // After the turn the authoritative history replaces the truncated tail.
-        ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
+        ev(&mut s, E::TurnDone { success: None, stop_reason: None, session_id: sid(), pending_soft_interrupts: None });
         ev(&mut s, E::History {
             session_id: sid(),
             messages: vec![
@@ -1688,7 +1849,7 @@ mod tests {
         ev(&mut s, E::History { session_id: sid(), messages: vec![hm("user", "go")], images: vec![] });
         assert_eq!(s.transcript.len(), 2);
         assert_eq!(s.transcript[1].tool_calls.len(), 1);
-        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "x".into(), error: None });
+        ev(&mut s, E::ToolDone { memory: None, ask: None, codemode: None, session_id: sid(), call_id: "t1".into(), name: "bash".into(), output: "x".into(), error: None });
         assert_eq!(s.transcript.len(), 2);
         assert_eq!(s.transcript[1].tool_calls[0].status, ToolStatus::Succeeded);
     }
@@ -1714,7 +1875,7 @@ mod tests {
     fn idle_history_replaces_assistant_entries() {
         let mut s = SessionState::default();
         text(&mut s, "stale");
-        ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
+        ev(&mut s, E::TurnDone { success: None, stop_reason: None, session_id: sid(), pending_soft_interrupts: None });
         ev(&mut s, E::History { session_id: sid(), messages: vec![hm("assistant", "fresh")], images: vec![] });
         let texts: Vec<_> = s.transcript.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, ["fresh"]);
@@ -1732,11 +1893,11 @@ mod tests {
     #[test]
     fn history_tool_rows_rebuild_cards() {
         let mut s = SessionState::default();
-        let tool = |id: &str, out: &str| HistoryMessage { attachments: vec![], timestamp_ms: None,
+        let tool = |id: &str, out: &str| HistoryMessage { ask: None, author: None, memory: None, attachments: vec![], timestamp_ms: None,
             response_stats: None,
             role: "tool".into(),
             content: out.into(),
-            tool: Some(jcode_sdk::HistoryTool { ask: None, codemode: None, duration_ms: None, id: id.into(), name: "bash".into(), input: serde_json::json!({"command":"ls"}) }),
+            tool: Some(jcode_sdk::HistoryTool { ask_receipt: false, is_error: false, ask: None, codemode: None, duration_ms: None, id: id.into(), name: "bash".into(), input: serde_json::json!({"command":"ls"}) }),
         };
         ev(&mut s, E::History {
             session_id: sid(),
@@ -1763,7 +1924,7 @@ mod tests {
     fn history_keeps_unseen_optimistic_tail() {
         let mut s = SessionState::default();
         s.apply_intent(LocalIntent::UserSentMessage("new one".into()));
-        let old = HistoryMessage { attachments: vec![], timestamp_ms: None, response_stats: None, role: "user".into(), content: "old".into(), tool: None };
+        let old = HistoryMessage { ask: None, author: None, memory: None, attachments: vec![], timestamp_ms: None, response_stats: None, role: "user".into(), content: "old".into(), tool: None };
         ev(&mut s, E::History { session_id: sid(), messages: vec![old], images: vec![] });
         let texts: Vec<_> = s.transcript.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, ["old", "new one"]);
@@ -1778,6 +1939,8 @@ mod tests {
         ev(
             &mut s,
             E::SoftInterruptInjected {
+                author: None,
+                timestamp_ms: None,
                 session_id: sid(),
                 content: None,
                 client_ids: vec!["q1".into()],
@@ -1809,6 +1972,29 @@ mod tests {
 
     fn photo(tag: u8) -> SessionImage {
         SessionImage::new("image/jpeg", vec![0xff, 0xd8, tag])
+    }
+
+    #[test]
+    fn video_limits_container_headers_and_history_round_trip() {
+        let mp4 = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+        for (mime, bytes) in [
+            ("video/mp4", mp4.as_slice()),
+            ("video/quicktime", b"\0\0\0\x18ftypqt  ".as_slice()),
+            ("video/webm", &[0x1a, 0x45, 0xdf, 0xa3]),
+        ] {
+            let clip = SessionImage::new(mime, bytes.to_vec());
+            assert!(clip.is_video());
+            assert!(clip.validate_attachment().is_ok());
+            assert_eq!(SessionImage::from_wire(mime, &clip.wire().1), Some(clip));
+        }
+        assert!(SessionImage::from_wire("video/webm", "AQID").is_none());
+        assert!(SessionImage::from_wire("video/mp4", "data:video/mp4;base64,AAAA").is_none());
+        let mut bytes = mp4.to_vec();
+        bytes.resize(MAX_VIDEO_BYTES, 0);
+        let mut clip = SessionImage::new("video/mp4", bytes);
+        assert!(clip.validate_attachment().is_ok());
+        std::sync::Arc::make_mut(&mut clip.bytes).push(0);
+        assert_eq!(clip.validate_attachment(), Err(VIDEO_TOO_LARGE));
     }
 
     fn generated(tag: u8, boundary: Option<usize>) -> jcode_sdk::api::RenderedImage {
@@ -1952,10 +2138,10 @@ mod tests {
         assert!(!s.pending_asks[0].approval && s.pending_asks[1].approval);
         s.apply_intent(LocalIntent::AskAnswered("ask-1".into()));
         assert_eq!(s.pending_asks.len(), 1);
-        ev(&mut s, E::ToolDone { ask: None, codemode: None, session_id: sid(), call_id: "c2".into(), name: "mcp".into(), output: "ok".into(), error: None });
+        ev(&mut s, E::ToolDone { memory: None, ask: None, codemode: None, session_id: sid(), call_id: "c2".into(), name: "mcp".into(), output: "ok".into(), error: None });
         assert!(s.pending_asks.is_empty());
         ev(&mut s, ask_event("ask-3", "c3", "question"));
-        ev(&mut s, E::TurnDone { session_id: sid(), pending_soft_interrupts: None });
+        ev(&mut s, E::TurnDone { success: None, stop_reason: None, session_id: sid(), pending_soft_interrupts: None });
         assert!(s.pending_asks.is_empty(), "a finished turn has nothing left to answer");
     }
 

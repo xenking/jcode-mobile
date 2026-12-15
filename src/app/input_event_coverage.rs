@@ -193,7 +193,7 @@ fn directory_go_keyboard_event_changes_directory_without_transport(cx: &mut Test
     tap(cx, "dir-input");
     assert_focus(&view, cx, |app| &app.dir_input);
     // The directory is prefilled by the route. Select it via a real key binding.
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes("secondary-a");
     cx.simulate_input(" /typed-repo ");
     cx.simulate_keystrokes("enter");
     view.read_with(cx, |app, _| {
@@ -217,6 +217,8 @@ fn composer_pointer_caret_unicode_keyboard_edit_and_focus_transfer(cx: &mut Test
     view.read_with(cx, |app, cx| {
         assert_eq!(app.composer.read(cx).text(), "👩🏽‍💻Z")
     });
+    // The row under the input is hidden while the keyboard is up.
+    cx.update(|window, cx| window.blur(cx));
     settle_keyboard(&view, cx);
     tap(cx, "location");
     tap(cx, "dir-input");

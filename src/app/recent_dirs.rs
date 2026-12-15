@@ -1,7 +1,8 @@
 //! Empty-session quick nav: resume recent/live conversations or start in a
 //! recently used cloud directory.
 
-use gpui::{AnyElement, Context, Window, div, prelude::*, px, svg};
+use crate::ink_border::InkBorder;
+use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 use jcode_mobile_core::Request;
 use jcode_mobile_core::jcode_sdk::SessionInfo;
 
@@ -106,10 +107,9 @@ impl MobileApp {
                     .flex_col()
                     .gap(px(8.))
                     .max_h(px(520.))
-                    .bg(t.surface_elevated)
+                    .bg(t.background)
                     .rounded_t(px(18.))
-                    .border_t_1()
-                    .border_color(t.border)
+                    .ink_top(t.text_muted)
                     .pt(px(8.))
                     .pb(px(12.))
                     .child(div().w_full().flex().justify_center().child(div().w(px(36.)).h(px(5.)).rounded_full().bg(t.text_muted)))
@@ -124,9 +124,7 @@ impl MobileApp {
                             .pr(px(4.))
                             .min_h(px(40.))
                             .rounded(px(12.))
-                            .bg(t.field)
-                            .border_1()
-                            .border_color(t.input_border)
+                            .ink_border(12., t.input_border)
                             .child(div().id("dir-input").debug_selector(|| "dir-input".into()).flex_1().min_w_0().child(self.dir_input.clone()))
                             .child(
                                 div()
@@ -135,7 +133,7 @@ impl MobileApp {
                                     .px(px(10.))
                                     .py(px(6.))
                                     .rounded(px(10.))
-                                    .bg(t.surface)
+                                    .ink_border(10., t.text_muted)
                                     .cursor_pointer()
                                     .child(super::label("Go", t.text_strong, 13.))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -174,53 +172,93 @@ impl MobileApp {
             .chain(std::iter::once(session.session_id.as_deref()))
             .flatten()
             .collect();
-        let sessions = suggested_sessions(list, &open_sessions);
-        if dirs.is_empty() && sessions.is_empty() {
+        let sessions: Vec<_> = suggested_sessions(list, &open_sessions).into_iter()
+            .filter(|s| s.status == "running" || s.user_connected).collect();
+        let local: Vec<_> = self.synced.sessions.iter().filter(|s| s.can_message())
+            .filter(|s| !open_sessions.contains(&s.session_id.as_str())).take(MAX_DIRS).cloned().collect();
+        if dirs.is_empty() && sessions.is_empty() && local.is_empty() && !self.synced.loading {
             return None;
         }
         let mut col = div()
             .id("start-suggestions")
             .debug_selector(|| "start-suggestions".into())
             .w_full()
+            .when(!std::ptr::eq(session, &self.session), |d| {
+                d.min_h_0().flex_1().overflow_y_scroll()
+            })
             .flex()
             .flex_col()
             .gap(px(6.));
-        if !sessions.is_empty() {
-            col = col.child(super::label("Continue a session", t.text_muted, 11.).pl(px(2.)).pb(px(2.)));
+        let header = |text: &'static str, first: bool| {
+            super::label(text, t.text_muted, 11.).pl(px(2.)).pb(px(2.)).when(!first, |d| d.pt(px(14.)))
+        };
+        let empty_note = |text: &'static str| super::label(text, t.text_muted, 12.5).pl(px(2.)).opacity(0.7);
+        // Two rows: the session's title, then what it is doing right now
+        // (an ink spinner while busy) and the repo it is in.
+        let row = |id: gpui::ElementId, busy: bool, title: String, status: String, repo: String, icon: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .min_h(px(52.))
+                .px(px(14.))
+                .py(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .relative()
+                .rounded(px(14.))
+                .cursor_pointer()
+                .active(|d| d.opacity(0.7))
+                .child(crate::ink_border::ink_frame(14., t.text_muted))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.))
+                    .child(super::label(title, t.text, 13.5).truncate())
+                    .child(div().flex().items_center().gap(px(6.)).min_w_0()
+                        .when(busy, |d| d.child(crate::ink_border::ink_spinner(16., t.text)))
+                        .child(super::label(status, if busy { t.text_secondary } else { t.text_muted }, 11.).min_w_0().truncate())
+                        .child(super::label("·", t.text_muted, 11.).flex_none())
+                        .child(super::label(repo, t.text_muted, 11.).flex_none())))
+                .child(crate::ink_border::ink_icon(icon, 13., 13., t.text_muted))
+        };
+
+        let paired = self.account.as_ref().is_some_and(jcode_mobile_core::direct::is_direct);
+        if !paired {
+            col = col.child(header("Active on your computers", true));
+        }
+        if !paired && local.is_empty() {
+            col = col.child(empty_note(if self.synced.loading { "Looking for sessions…" } else { "No active local sessions" }));
+        }
+        for (i, s) in local.into_iter().enumerate() {
+            let (location, _) = crate::labels::cloud_location(s.cwd.as_deref());
+            let status = local_status(&s);
+            let title = s.display_title();
+            col = col.child(
+                row(("local-session", i).into(), s.busy, title.clone(), status, location.to_string(), "icons/laptop.svg")
+                    .debug_selector(move || format!("local-session-{i}"))
+                    .a11y_button(format!("Open {title}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_local_chat(s.clone(), None, cx))),
+            );
+        }
+
+        col = col.child(header(if paired { "Active on your computer" } else { "Active in the cloud" }, paired));
+        if sessions.is_empty() {
+            col = col.child(empty_note(if paired { "No active sessions" } else { "No active cloud sessions" }));
         }
         for (i, session) in sessions.into_iter().enumerate() {
             let sid = session.session_id.clone();
-            let live = session.status == "running" || session.user_connected;
-            let action = if live { "Attach" } else { "Resume" };
             let title = super::sidebar::session_title(session);
             let (location, _) = crate::labels::cloud_location(session.working_dir.as_deref());
+            let busy = session.status == "running";
+            let status = if busy { "Working" } else { "Waiting for you" }.to_string();
             col = col.child(
-                div()
-                    .id(("suggested-session", i))
+                row(("suggested-session", i).into(), busy, title.to_string(), status, location.to_string(), if paired { "icons/laptop.svg" } else { "icons/cloud.svg" })
                     .debug_selector(move || format!("suggested-session-{i}"))
-                    .a11y_button(format!("{action} {title}"))
-                    .flex_none()
-                    .min_h(px(44.))
-                    .px(px(14.))
-                    .py(px(4.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .rounded(px(22.))
-                    .bg(t.surface)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(t.surface_elevated))
-                    .active(|d| d.bg(t.surface_elevated))
-                    .child(div().flex_none().size(px(5.)).rounded_full().bg(if live { t.ok } else { t.text_muted }))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.))
-                        .child(super::label(title, t.text, 13.5).w_full().min_w_0().truncate())
-                        .child(super::label(location, t.text_muted, 11.).w_full().min_w_0().truncate()))
-                    .child(crate::icons::icon(crate::icons::Icon::ChevronRight, px(18.), t.text_muted))
+                    .a11y_button(format!("Attach {title}"))
                     .on_click(cx.listener(move |this, _, _, cx| this.drawer_open_session(sid.clone(), cx))),
             );
         }
-        if !dirs.is_empty() {
-            col = col.child(super::label("Recent directories", t.text_muted, 11.).pl(px(2.)).pt(px(16.)).pb(px(2.)));
+        col = col.child(header("Common directories", false));
+        if dirs.is_empty() {
+            col = col.child(empty_note("No directories yet"));
         }
         for (i, dir) in dirs.into_iter().enumerate() {
             let (name, parent) = crate::labels::cloud_location(Some(&dir));
@@ -235,9 +273,9 @@ impl MobileApp {
                     .items_center()
                     .gap(px(10.))
                     .rounded(px(12.))
-                    .bg(t.surface)
+                    .ink_border(12., t.text_muted)
                     .cursor_pointer()
-                    .child(svg().path("icons/cloud.svg").size(px(14.)).flex_none().text_color(t.text_muted))
+                    .child(crate::ink_border::ink_icon("icons/cloud.svg", 14., 14., t.text_muted))
                     .child(
                         div()
                             .flex_1()
@@ -260,6 +298,20 @@ impl MobileApp {
 
 /// Keep running agents ahead of ready/connected sessions, then sort by activity.
 /// Sessions already represented by any open tab are never suggestions.
+/// What a local session is doing: its latest activity line while busy.
+fn local_status(s: &jcode_mobile_core::mobile_sync::SyncedSession) -> String {
+    if !s.busy {
+        return if s.live { "Waiting for you" } else { "Idle" }.into();
+    }
+    s.last_message_preview
+        .as_deref()
+        .and_then(|p| p.lines().map(str::trim).find(|l| !l.is_empty()))
+        // Drop the leading tool emoji; the spinner already says "busy".
+        .map(|l| l.trim_start_matches(|c: char| !c.is_alphanumeric()).to_string())
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| "Working".into())
+}
+
 fn suggested_sessions<'a>(sessions: &'a [SessionInfo], open_sessions: &[&str]) -> Vec<&'a SessionInfo> {
     let mut rows: Vec<_> = sessions.iter()
         .filter(|s| !s.archived && s.parent_session_id.is_none() && !open_sessions.contains(&s.session_id.as_str()))
@@ -275,21 +327,23 @@ fn suggested_sessions<'a>(sessions: &'a [SessionInfo], open_sessions: &[&str]) -
     rows
 }
 
-/// Distinct working dirs, newest session first.
+/// Distinct working dirs, most used first, ties broken by recency.
 fn recent_dirs(sessions: &[SessionInfo]) -> Vec<String> {
     let mut rows: Vec<&SessionInfo> = sessions.iter().filter(|s| s.parent_session_id.is_none()).collect();
     rows.sort_by_key(|s| std::cmp::Reverse(super::sidebar::created_ms(&s.session_id).unwrap_or(0)));
-    let mut out: Vec<String> = vec![];
+    // (dir, uses, recency rank)
+    let mut out: Vec<(String, usize, usize)> = vec![];
     for s in rows {
         let Some(d) = s.working_dir.as_deref().map(str::trim).filter(|d| !d.is_empty()) else { continue };
-        if !out.iter().any(|o| o.trim_end_matches('/') == d.trim_end_matches('/')) {
-            out.push(d.to_string());
-        }
-        if out.len() == MAX_DIRS {
-            break;
+        if let Some(o) = out.iter_mut().find(|o| o.0.trim_end_matches('/') == d.trim_end_matches('/')) {
+            o.1 += 1;
+        } else {
+            let rank = out.len();
+            out.push((d.to_string(), 1, rank));
         }
     }
-    out
+    out.sort_by_key(|o| (std::cmp::Reverse(o.1), o.2));
+    out.into_iter().take(MAX_DIRS).map(|o| o.0).collect()
 }
 
 #[cfg(test)]

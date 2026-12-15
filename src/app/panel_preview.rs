@@ -1,5 +1,6 @@
 //! Faithful, inert neighboring session panels. Message and composer rendering
 //! is shared with the active panel, using the parked tab's own draft and tools.
+use crate::ink_border::InkBorder;
 use super::*;
 
 impl MobileApp {
@@ -8,18 +9,16 @@ impl MobileApp {
         let parked = self.parked.iter().find(|p| p.id == id)?;
         let session = &parked.session;
         let status = || Self::connection_status_text_for(session)
-            .map(|text| orb_row(&parked.preview_status_orb, text, t.text_muted));
+            .map(|text| orb_row(crate::ink::Shape::Kernel, text, t.text_muted));
         let empty = session.transcript.is_empty() && session.notices.is_empty() && !session.is_reasoning;
         let body = if empty {
             div().flex_1().min_h_0().flex().flex_col().justify_end()
                 .px(px(16.)).pb(px(14.)).gap(px(12.))
                 .pt(px(12.))
-                .child(label(concat!("Jcode Mobile v", env!("CARGO_PKG_VERSION")), t.text_muted, 12.))
+                .child(label(crate::app::version_label(), t.text_muted, 12.))
                 .child(div().flex_1())
                 .children(status())
                 .when_some(session.error_banner.clone(), |d, error| d.child(banner(&error, t.error, t)))
-                .child(label("What would you like to work on?", t.text, 20.).line_height(crate::system::fs(28.)))
-                .children(self.render_computer_stats(t))
                 .children(self.render_recent_dirs_for(session, t, cx))
                 .into_any_element()
         } else {
@@ -59,7 +58,7 @@ impl MobileApp {
             }
             if let Some(activity) = Self::activity_for(session) {
                 parked.preview_activity_orb.update(cx, |orb, cx| orb.set_state(orb_state(activity), cx));
-                rows.push(orb_row(&parked.preview_activity_orb, activity, t.text_muted).into_any_element());
+                rows.push(orb_row(super::activity_shape(activity), activity, t.text_muted).into_any_element());
             }
             if let Some(error) = &session.error_banner {
                 rows.push(banner(error, t.error, t).into_any_element());
@@ -78,14 +77,14 @@ impl MobileApp {
                         .px(px(14.)).py(px(12.)).children(rows.finish())))
                 .when(show_jump, |d| d.child(div().absolute().right(px(14.)).bottom(px(8.))
                     .size(px(44.)).rounded_full().flex().items_center().justify_center()
-                    .bg(t.background).border_1().border_color(t.border_focus)
+                    .bg(t.background).child(crate::ink_border::ink_frame(999., t.border_focus))
                     .text_color(t.text_strong).child("↓")))
                 .into_any_element()
         };
         Some(div().id(("panel-preview", id)).debug_selector(move || format!("panel-preview-{id}"))
             .relative().size_full().flex().flex_col()
             .when(!empty && !matches!(session.phase, ConnectionPhase::Connected | ConnectionPhase::Failed { .. }), |d| {
-                d.child(div().px(px(14.)).py(px(6.)).border_b_1().border_color(t.border).children(status()))
+                d.child(div().px(px(14.)).py(px(6.)).ink_bottom(t.text_muted).children(status()))
             })
             .child(div().relative().flex_1().min_h_0().flex().flex_col().overflow_hidden().child(body))
             .child(div().id("preview-composer").debug_selector(|| "preview-composer".into())
@@ -235,7 +234,6 @@ Third output line".into(),
         view.update(cx, |app, cx| { app.disable_transcript_windowing = false; cx.notify(); });
         draw(cx);
         let header = cx.debug_bounds("menu").unwrap();
-        let git = cx.debug_bounds("git-pull-handle").unwrap();
         park_and_preview(&view, cx);
         let panel = cx.debug_bounds("panel-preview-0").unwrap();
         let composer = cx.debug_bounds("preview-composer").unwrap();
@@ -263,7 +261,7 @@ Third output line".into(),
         assert_eq!(preview_scroll().max_offset(), destination_range, "coalesced preview must retain the complete scroll range");
         assert_eq!(preview_scroll().offset(), destination_offset);
         assert_eq!(cx.debug_bounds("menu").unwrap(), header);
-        assert_eq!(cx.debug_bounds("git-pull-handle").unwrap(), git);
+        assert!(cx.debug_bounds("git-pull-handle").is_none());
         cx.update(|window, cx| view.update(cx, |app, cx| {
             for _ in 0..20 {
                 assert!(app.render_panel_preview(0, &Theme::pure_black(), window, cx).is_some());
@@ -321,6 +319,38 @@ Third output line".into(),
             assert_eq!(app.composer.read(cx).text(), DRAFT);
             assert_eq!(app.parked.len(), 1);
         });
+    }
+
+    #[gpui::test]
+    fn destination_ignores_horizontal_fling_then_scrolls_vertically(cx: &mut TestAppContext) {
+        use gpui::TouchPhase::{Started, Moved, Ended};
+        let (view, cx) = mount(cx);
+        prepare_destination(&view, cx);
+        park_and_preview(&view, cx);
+        let at = point(px(160.), px(280.));
+        let wheel = |phase, dx, dy, cx: &mut VisualTestContext| {
+            cx.simulate_event(gpui::ScrollWheelEvent {
+                position: at, delta: gpui::ScrollDelta::Pixels(point(px(dx), px(dy))),
+                modifiers: Modifiers::default(), touch_phase: phase,
+            });
+            draw(cx);
+        };
+        wheel(Started, 40., 0., cx);
+        wheel(Ended, 0., 0., cx);
+        view.update(cx, |app, cx| {
+            assert_eq!(app.active_tab, 0);
+            // Finish only the visual landing, not the gesture or its momentum state.
+            app.swipe.panel_offset(390., false, true, std::time::Instant::now() + crate::swipe::SETTLE);
+            cx.notify();
+        });
+        draw(cx);
+        wheel(Moved, 48., 0., cx);
+        view.read_with(cx, |app, _| assert_eq!(app.transcript_scroll.offset().y, px(-180.),
+            "the previous tab's horizontal fling must not scroll destination history"));
+        wheel(Started, 0., 24., cx);
+        wheel(Moved, 0., 36., cx);
+        view.read_with(cx, |app, _| assert_eq!(app.transcript_scroll.offset().y, px(-120.),
+            "the next vertical gesture must scroll the destination immediately"));
     }
 
     #[gpui::test]

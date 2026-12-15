@@ -10,6 +10,7 @@ use jcode_mobile_core::jcode_sdk::{AskAnswer, AskResponse};
 #[derive(Default)]
 pub(super) struct AskDraft {
     request_id: Option<String>,
+    revision: Option<u64>,
     step: usize,
     answers: Vec<AskAnswer>,
     picked: Vec<String>,
@@ -23,10 +24,11 @@ fn answers_on_tap(questions: &[jcode_mobile_core::jcode_sdk::AskQuestion]) -> bo
 impl MobileApp {
     fn ask_answer(&mut self, answers: Option<Vec<AskAnswer>>, cx: &mut Context<Self>) {
         let Some(request_id) = self.ask_draft.request_id.take() else { return };
+        let revision = self.ask_draft.revision;
         self.ask_draft = AskDraft::default();
         self.ask_other.update(cx, |input, cx| input.set_text("", cx));
         self.session.apply_intent(LocalIntent::AskAnswered(request_id.clone()));
-        self.send(|id| Request::AnswerAsk { id, request_id, response: AskResponse { answers } });
+        self.send(|id| Request::AnswerAsk { id, request_id, response: AskResponse { answers, revision, ..Default::default() } });
         cx.notify();
     }
 
@@ -82,11 +84,13 @@ impl MobileApp {
 
     pub(super) fn render_ask_card(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ask = self.session.pending_asks.first()?.clone();
-        if self.ask_draft.request_id.as_deref() != Some(ask.request_id.as_str()) {
+        if self.ask_draft.request_id.as_deref() != Some(ask.request_id.as_str())
+            || self.ask_draft.revision != ask.revision
+        {
             // A new card outranks the composer: give its choices the room the keyboard held.
             window.blur(cx);
             window.dismiss_virtual_keyboard();
-            self.ask_draft = AskDraft { request_id: Some(ask.request_id.clone()), ..Default::default() };
+            self.ask_draft = AskDraft { request_id: Some(ask.request_id.clone()), revision: ask.revision, ..Default::default() };
         }
         let step = self.ask_draft.step.min(ask.questions.len().saturating_sub(1));
         let question = ask.questions.get(step)?.clone();

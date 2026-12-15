@@ -29,6 +29,7 @@ fn server(expected: usize) -> (Account, std::thread::JoinHandle<Vec<Vec<String>>
                 }
                 Err(error) => panic!("fixture accept: {error}"),
             };
+            socket.set_nonblocking(false).unwrap();
             socket.set_nodelay(true).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(2)))
@@ -113,7 +114,7 @@ fn requests_reuse_transport_without_retaining_account_headers_or_results() {
                 .contains(&format!("authorization: bearer {key}\r\n"))
         );
     }
-    assert!(requests[0].starts_with("GET /v1/mobile/sessions?limit=500 "));
+    assert!(requests[0].starts_with("GET /v1/mobile/sessions?limit=500&include_live=1 "));
     assert!(requests[1].starts_with("GET /v1/mobile/commands "));
 }
 

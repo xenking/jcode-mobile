@@ -1,5 +1,65 @@
 # Cloud startup latency, November 6, 2026
 
+## December 5: rejected companion launcher was retried as a dead connection
+
+A fresh build of `startup_stages` reproduced a failed launch against the saved
+cloud account. SSH authenticated in about 529 ms, but the API stream closed
+before hello. Mobile discarded that authenticated master, repeated control-plane
+provisioning, and failed again after about 4 seconds. Read-only, host-key-pinned
+SSH confirmed that the deployed companion reported `v0.99.1-dev` and rejected
+`--serverless`. The older diagnostic executable connected successfully because
+it predated the guarded serverless launcher, so it was not a valid baseline for
+the current app. No inference was submitted by these diagnostics.
+
+The SSH channel pump now preserves a nonzero process exit or launch failure as
+`StartupFailed`, rather than losing it as a generic stream closure. It briefly
+allows exit-status to follow EOF and never exposes remote stderr, which may
+contain credentials. Cloud connect propagates that error without throwing away
+SSH and reprovisioning. The connection loop treats explicit startup failures as
+terminal instead of adding six exponential retries. A clean stream closure or
+network disconnect remains retryable. Attach/create and runtime validation also
+have distinct progress messages instead of retaining the API-opening label.
+
+This is not a companion update or a mobile release. Existing cloud companions
+must support the guarded serverless command, and a new mobile build must ship
+the retry fix. A compatible public runtime health check alone does not establish
+companion compatibility or physical-phone startup latency.
+
+Validation: hosted core tests passed 180 tests with 4 intentionally ignored
+(`20261205-201007613-2397178`). The rebuilt live probe stopped with the sanitized
+`StartupFailed` error in about 0.8 seconds, with one authentication and no
+control-plane fallback. This measures rejection latency, not successful session
+startup. No deployed companion or app binary was replaced.
+
+### Follow-through: companion repaired on the saved account's cloud host
+
+The previous paragraph records the initial source-only validation. Follow-up
+work built a portable companion using hosted `justrust zigbuild --remote
+--profile selfdev -p jcode --bin jcode --target
+x86_64-unknown-linux-gnu.2.17 --features linux-compat-vendored-openssl`
+(`20261205-201557642-2420079`). The packaging script verified the AL2023 ABI and
+the rollout check verified both guarded help and shared-runtime capabilities.
+The candidate answered a real serverless hello before activation. A dependency
+bundle was also tried, but rejected before activation because its explicit
+dynamic-loader wrapper broke child-daemon spawning. The portable ELF does not
+have that problem.
+
+The account host's existing managed runtime updater checksum-verified package
+`d2ac5ed118d1d9bf9938553c63453a6aef06960c2362ec9f138275afd05f1ec6` and
+selected `v1.4.1-dev` with `push` followed by `activate-live`. The old package
+remains recorded as the previous release. No daemon restart/reload or inference
+request was performed. This updates that account host, not the fleet image.
+
+The freshly rebuilt mobile startup probe then passed three cold connections
+through the real launcher: API hello in 909/917/887 ms, and existing-session
+attachment in 1236/1212/1188 ms total. An additional read-only protocol check
+verified `hello_ok`, `attached`, and matching-session `runtime_info` with
+provider `serverless`. No new session or prompt was created by these checks.
+These are real mobile-core transport measurements from Linux, not physical
+iPhone launch-time measurements. The server-side incompatibility is repaired
+for existing app builds too. The clearer progress and fail-fast retry changes
+still require a future mobile build to ship.
+
 ## Why a four-second estimate was not a launch-time guarantee
 
 The mobile connection has separate control-plane wake/key registration, TCP/SSH authentication, remote API process startup/hello, and session create/attach stages. The previous two-second deadline covered channel open, remote exec, and API hello together. If a waking or loaded machine took longer, the app discarded successful SSH authentication, retried cloud setup, and added exponential reconnect backoff. With six retries, the backoff alone can add 61 seconds (1 + 2 + 4 + 8 + 16 + 30), excluding all network and startup work.

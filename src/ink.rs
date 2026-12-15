@@ -1,0 +1,721 @@
+//! The jcode.sh ink engine (public/donut.js `startInkDonut`), ported 1:1 from
+//! its two WebGL2 fragment shaders. GPUI has no custom-shader hook, so both
+//! passes run per pixel on the CPU at the same capped backing scale:
+//!
+//! 1. `FS_GBUF` raymarches the torus SDF into a G-buffer of view normal,
+//!    lambert * ambient occlusion, and depth (quantized like the RGBA8 target).
+//! 2. `FS_STYLE` draws ink from it: tremoring triple-stroke contour, two offset
+//!    hairline passes, two cross-hatch layers with shade-driven width, wash,
+//!    paper tooth and grain, and depth fade.
+//!
+//! Keep constants identical to donut.js; this is the same drawing, not a lookalike.
+
+/// Matches donut.js: rotation matrix in GLSL `mat3` layout, `m[col][row]`.
+pub type Mat3 = [[f32; 3]; 3];
+
+pub type Quat = [f32; 4];
+
+pub fn q_mul(a: Quat, b: Quat) -> Quat {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+pub fn q_norm(q: Quat) -> Quat {
+    let m = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if !m.is_finite() || m == 0. {
+        return [1., 0., 0., 0.];
+    }
+    [q[0] / m, q[1] / m, q[2] / m, q[3] / m]
+}
+
+pub fn q_axis_angle(ax: f32, ay: f32, az: f32, ang: f32) -> Quat {
+    let h = ang * 0.5;
+    let s = h.sin();
+    [h.cos(), ax * s, ay * s, az * s]
+}
+
+pub fn q_to_mat3(q: Quat) -> Mat3 {
+    let [w, x, y, z] = q;
+    let (xx, yy, zz, xy, xz, yz, wx, wy, wz) = (
+        x * x,
+        y * y,
+        z * z,
+        x * y,
+        x * z,
+        y * z,
+        w * x,
+        w * y,
+        w * z,
+    );
+    [
+        [1. - 2. * (yy + zz), 2. * (xy + wz), 2. * (xz - wy)],
+        [2. * (xy - wz), 1. - 2. * (xx + zz), 2. * (yz + wx)],
+        [2. * (xz + wy), 2. * (yz - wx), 1. - 2. * (xx + yy)],
+    ]
+}
+
+type V3 = [f32; 3];
+
+fn mul(m: &Mat3, v: V3) -> V3 {
+    [
+        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn mul_t(m: &Mat3, v: V3) -> V3 {
+    [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
+}
+
+fn dot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalize(v: V3) -> V3 {
+    let l = dot(v, v).sqrt();
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+
+/// Product objects the pen can draw, all sized to the donut's frame.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Shape {
+    /// jcode.
+    Donut,
+    /// justrust: the spoked gear.
+    Gear,
+    /// rust-kernel: a core cube inside a box frame.
+    Kernel,
+    /// form lang: the proof tower of stacked slabs.
+    Form,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 4] = [Shape::Donut, Shape::Gear, Shape::Kernel, Shape::Form];
+
+    /// Pose at turn `a` (radians) for a spinner: each object turns the way
+    /// it reads best. The gear turns on its axle, the tower on its base.
+    pub fn spin(self, a: f32) -> Quat {
+        match self {
+            Shape::Donut => q_norm(q_mul(q_axis_angle(0.36, 0.93, 0., a), q_axis_angle(1., 0., 0., 1.05))),
+            Shape::Gear => q_norm(q_mul(q_axis_angle(1., 0., 0., -0.55), q_axis_angle(0., 0., 1., a))),
+            Shape::Kernel => q_norm(q_mul(q_axis_angle(0.355, 0.917, 0.197, a), q_axis_angle(0.707, 0.707, 0., 0.6))),
+            Shape::Form => q_norm(q_mul(q_axis_angle(1., 0., 0., 0.4), q_axis_angle(0., 1., 0., a))),
+        }
+    }
+}
+
+fn round_box(p: V3, b: V3, r: f32) -> f32 {
+    let q = [p[0].abs() - b[0], p[1].abs() - b[1], p[2].abs() - b[2]];
+    let o = [q[0].max(0.), q[1].max(0.), q[2].max(0.)];
+    dot(o, o).sqrt() + q[0].max(q[1]).max(q[2]).min(0.) - r
+}
+
+fn box_frame(p: V3, b: f32, e: f32) -> f32 {
+    let p = [p[0].abs() - b, p[1].abs() - b, p[2].abs() - b];
+    let q = [(p[0] + e).abs() - e, (p[1] + e).abs() - e, (p[2] + e).abs() - e];
+    let edge = |a: V3| {
+        let o = [a[0].max(0.), a[1].max(0.), a[2].max(0.)];
+        dot(o, o).sqrt() + a[0].max(a[1]).max(a[2]).min(0.)
+    };
+    edge([p[0], q[1], q[2]]).min(edge([q[0], p[1], q[2]])).min(edge([q[0], q[1], p[2]]))
+}
+
+/// The website gear (halftone-object.js), scaled into the donut's frame.
+fn gear(p: V3) -> f32 {
+    use std::f32::consts::TAU;
+    const S: f32 = 0.56;
+    let p = [p[0] / S, p[1] / S, p[2] / S];
+    let (teeth, r_out, r_in, tooth, half_t, round, hub, spokes) =
+        (12., 2.05, 1.25, 0.42, 0.5, 0.14, 0.42, 5.);
+    let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+    let a = p[1].atan2(p[0]);
+    let u = (a * teeth / TAU).rem_euclid(1.) - 0.5;
+    let t = ((0.3 - u.abs()) * 6.).clamp(0., 1.);
+    let mut d2 = (r - (r_out + tooth * t)).max(r_in - r);
+    let seg = TAU / spokes;
+    let su = ((a / seg).rem_euclid(1.) - 0.5) * seg;
+    let spoke = ((su.sin() * r).abs() - 0.17).max(r - r_in - 0.05);
+    d2 = d2.min((r - hub).min(spoke));
+    let dz = p[2].abs() - (half_t - round);
+    d2 += round;
+    (d2.max(dz).min(0.) + (d2.max(0.).powi(2) + dz.max(0.).powi(2)).sqrt() - round) * S
+}
+
+fn map_shape(shape: Shape, p: V3) -> f32 {
+    match shape {
+        Shape::Donut => {
+            let qx = (p[0] * p[0] + p[1] * p[1]).sqrt() - 0.95;
+            (qx * qx + p[2] * p[2]).sqrt() - 0.44
+        }
+        Shape::Gear => gear(p),
+        Shape::Kernel => {
+            const S: f32 = 0.66;
+            let q = [p[0] / S, p[1] / S, p[2] / S];
+            (box_frame(q, 1.05, 0.14) - 0.006).min(round_box(q, [0.45; 3], 0.012)) * S
+        }
+        Shape::Form => {
+            let slab = |y: f32, w: f32| round_box([p[0], p[1] - y, p[2]], [w, 0.13, w * 0.8], 0.03);
+            slab(-0.62, 0.95).min(slab(-0.2, 0.72)).min(slab(0.22, 0.5)).min(slab(0.62, 0.28))
+        }
+    }
+}
+
+thread_local! {
+    static SHAPE: std::cell::Cell<Shape> = const { std::cell::Cell::new(Shape::Donut) };
+}
+
+/// Radius enclosing every `Shape` (the form tower's corners reach ~1.45).
+const BOUND: f32 = 1.5;
+
+fn map(p: V3) -> f32 {
+    map_shape(SHAPE.with(|s| s.get()), p)
+}
+
+fn calc_normal(p: V3) -> V3 {
+    let e = 0.0025f32;
+    let s = |o: V3| map([p[0] + o[0], p[1] + o[1], p[2] + o[2]]);
+    let (a, b, c, d) = (s([e, -e, -e]), s([-e, -e, e]), s([-e, e, -e]), s([e, e, e]));
+    normalize([
+        e * a - e * b - e * c + e * d,
+        -e * a - e * b + e * c + e * d,
+        -e * a + e * b - e * c + e * d,
+    ])
+}
+
+fn q8(v: f32) -> f32 {
+    (v.clamp(0., 1.) * 255.).round() / 255.
+}
+
+/// Pass 1 (`FS_GBUF`). Rows are stored bottom-up, like a GL framebuffer.
+pub fn gbuffer(rot: &Mat3, w: usize, h: usize) -> Vec<[f32; 4]> {
+    let shape = SHAPE.with(|s| s.get());
+    let mut out = vec![[0.5, 0.5, 0., 0.]; w * h];
+    let light = normalize([-0.48, 0.72, 0.50]);
+    let threads = worker_threads(w * h);
+    let rows_per = h.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (chunk_i, chunk) in out.chunks_mut(rows_per * w).enumerate() {
+            scope.spawn(move || {
+                SHAPE.with(|s| s.set(shape));
+                for (i, px) in chunk.iter_mut().enumerate() {
+                    let (x, y) = (i % w, chunk_i * rows_per + i / w);
+                    let uv = [
+                        ((x as f32 + 0.5) / w as f32) * 2. - 1.,
+                        ((y as f32 + 0.5) / h as f32) * 2. - 1.,
+                    ];
+                    let oro = mul_t(rot, [0., 0., 4.836]);
+                    let ord = mul_t(rot, normalize([uv[0], uv[1], -2.466]));
+                    // Every object fits inside radius BOUND: rays that miss
+                    // it are background, and marching starts at its surface.
+                    let b = dot(oro, ord);
+                    let disc = b * b - (dot(oro, oro) - BOUND * BOUND);
+                    if disc < 0. {
+                        continue;
+                    }
+                    let (near, far) = (-b - disc.sqrt(), -b + disc.sqrt());
+                    let mut t = near.max(1.5);
+                    let mut hit = false;
+                    for _ in 0..64 {
+                        let d = map([
+                            oro[0] + ord[0] * t,
+                            oro[1] + ord[1] * t,
+                            oro[2] + ord[2] * t,
+                        ]);
+                        if d < 0.0018 {
+                            hit = true;
+                            break;
+                        }
+                        t += d;
+                        if t > far.min(8.) {
+                            break;
+                        }
+                    }
+                    if !hit {
+                        continue;
+                    }
+                    let pos = [
+                        oro[0] + ord[0] * t,
+                        oro[1] + ord[1] * t,
+                        oro[2] + ord[2] * t,
+                    ];
+                    let n = calc_normal(pos);
+                    let at =
+                        |k: f32| map([pos[0] + n[0] * k, pos[1] + n[1] * k, pos[2] + n[2] * k]);
+                    let ao = 1.
+                        - (0.08 - at(0.08)).max(0.) * 3.2
+                        - (0.20 - at(0.20)).max(0.) * 1.4
+                        - (0.40 - at(0.40)).max(0.) * 0.55;
+                    let nw = normalize(mul(rot, n));
+                    let diff = dot(nw, light).max(0.) * ao.clamp(0.25, 1.0);
+                    *px = [
+                        q8(nw[0] * 0.5 + 0.5),
+                        q8(nw[1] * 0.5 + 0.5),
+                        q8(diff),
+                        q8(((t - 2.2) / 4.0).clamp(0.01, 1.0)),
+                    ];
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Small images (spinners) run on the calling thread: spawning workers
+/// costs more than the raymarch itself below about 128x128.
+fn worker_threads(pixels: usize) -> usize {
+    if pixels < 128 * 128 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+}
+
+fn fract(x: f32) -> f32 {
+    x - x.floor()
+}
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn hash21(p: [f32; 2]) -> f32 {
+    let mut p = [fract(p[0] * 123.34), fract(p[1] * 456.21)];
+    let d = p[0] * (p[0] + 45.32) + p[1] * (p[1] + 45.32);
+    p = [p[0] + d, p[1] + d];
+    fract(p[0] * p[1])
+}
+
+fn vnoise(p: [f32; 2]) -> f32 {
+    let (i, f) = ([p[0].floor(), p[1].floor()], [fract(p[0]), fract(p[1])]);
+    let f = [
+        f[0] * f[0] * (3. - 2. * f[0]),
+        f[1] * f[1] * (3. - 2. * f[1]),
+    ];
+    mix(
+        mix(hash21(i), hash21([i[0] + 1., i[1]]), f[0]),
+        mix(
+            hash21([i[0], i[1] + 1.]),
+            hash21([i[0] + 1., i[1] + 1.]),
+            f[0],
+        ),
+        f[1],
+    )
+}
+
+fn len2(a: [f32; 4], b: [f32; 4]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+struct Tex<'a> {
+    data: &'a [[f32; 4]],
+    w: usize,
+    h: usize,
+}
+
+impl Tex<'_> {
+    /// LINEAR filtering with CLAMP_TO_EDGE, like the WebGL texture.
+    fn sample(&self, uv: [f32; 2]) -> [f32; 4] {
+        let x = (uv[0] * self.w as f32 - 0.5).clamp(0., self.w as f32 - 1.);
+        let y = (uv[1] * self.h as f32 - 0.5).clamp(0., self.h as f32 - 1.);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let g = |x: usize, y: usize| self.data[x + y * self.w];
+        let (a, b, c, d) = (g(x0, y0), g(x1, y0), g(x0, y1), g(x1, y1));
+        let mut o = [0.; 4];
+        for k in 0..4 {
+            o[k] = mix(mix(a[k], b[k], fx), mix(c[k], d[k], fx), fy);
+        }
+        o
+    }
+}
+
+fn add(uv: [f32; 2], x: f32, y: f32) -> [f32; 2] {
+    [uv[0] + x, uv[1] + y]
+}
+
+/// Hairline edge for one offset sample point (`hEdge` / `h2Edge`).
+fn hair_edge(tex: &Tex, uv: [f32; 2], tx: f32, ty: f32) -> f32 {
+    let (c, l, r) = (
+        tex.sample(uv),
+        tex.sample(add(uv, -tx, 0.)),
+        tex.sample(add(uv, tx, 0.)),
+    );
+    let (u, d) = (tex.sample(add(uv, 0., ty)), tex.sample(add(uv, 0., -ty)));
+    let depth = smoothstep(0.038, 0.11, (l[3] - r[3]).abs().max((u[3] - d[3]).abs()));
+    let normal = if c[3] > 0. && l[3] > 0. && r[3] > 0. && u[3] > 0. && d[3] > 0. {
+        smoothstep(0.09, 0.23, len2(l, r).max(len2(u, d))) * 0.85
+    } else {
+        0.
+    };
+    depth.max(normal)
+}
+
+/// Pass 2 (`FS_STYLE`): ink alpha per pixel, rows top-down for upload.
+pub fn style(g: &[[f32; 4]], w: usize, h: usize) -> Vec<f32> {
+    let tex = Tex { data: g, w, h };
+    let mut out = vec![0f32; w * h];
+    let threads = worker_threads(w * h);
+    let rows_per = h.div_ceil(threads).max(1);
+    let tex = &tex;
+    std::thread::scope(|scope| {
+        for (chunk_i, chunk) in out.chunks_mut(rows_per * w).enumerate() {
+            scope.spawn(move || {
+                for (i, px) in chunk.iter_mut().enumerate() {
+                    let (x, row) = (i % w, chunk_i * rows_per + i / w);
+                    let y = h - 1 - row; // GL origin is bottom-left.
+                    *px = style_pixel(tex, x, y);
+                }
+            });
+        }
+    });
+    out
+}
+
+fn style_pixel(tex: &Tex, x: usize, y: usize) -> f32 {
+    let (w, h) = (tex.w as f32, tex.h as f32);
+    let (tx, ty) = (1. / w, 1. / h);
+    let sc = [x as f32 + 0.5, y as f32 + 0.5];
+    let s = |k: f32, ox: f32, oy: f32| [sc[0] * k + ox, sc[1] * k + oy];
+    let v_uv = [sc[0] / w, sc[1] / h];
+    let t1 = [
+        vnoise(s(0.028, 0., 0.)) - 0.5,
+        vnoise(s(0.028, 17.3, 9.1)) - 0.5,
+    ];
+    let t2 = [
+        vnoise(s(0.085, 41.2, 3.7)) - 0.5,
+        vnoise(s(0.085, 7.9, 53.1)) - 0.5,
+    ];
+    let tremor = [
+        (t1[0] * 2.5 + t2[0] * 1.1) * 2.5,
+        (t1[1] * 2.5 + t2[1] * 1.1) * 2.5,
+    ];
+    let pressure = 0.42 + 1.15 * vnoise(s(0.024, 5.7, 31.4));
+    let uv = [v_uv[0] + tremor[0] * tx, v_uv[1] + tremor[1] * ty];
+    let st = [tx * (0.48 + 0.50 * pressure), ty * (0.48 + 0.50 * pressure)];
+    let c = tex.sample(uv);
+    let (l, r) = (
+        tex.sample(add(uv, -st[0], 0.)),
+        tex.sample(add(uv, st[0], 0.)),
+    );
+    let (u, d) = (
+        tex.sample(add(uv, 0., st[1])),
+        tex.sample(add(uv, 0., -st[1])),
+    );
+    let (lu, rd) = (
+        tex.sample(add(uv, -st[0], st[1])),
+        tex.sample(add(uv, st[0], -st[1])),
+    );
+    let depth = c[3];
+    let d_edge = (l[3] - r[3])
+        .abs()
+        .max((u[3] - d[3]).abs())
+        .max((lu[3] - rd[3]).abs());
+    let n_edge = if depth > 0. && l[3] > 0. && r[3] > 0. && u[3] > 0. && d[3] > 0. {
+        len2(l, r).max(len2(u, d))
+    } else {
+        0.
+    };
+    let grain = hash21([(sc[0] * 0.75).floor(), (sc[1] * 0.75).floor()]);
+    let depth_fade = 1. - ((depth - 0.22) * 2.28).clamp(0., 0.80);
+    let sil = smoothstep(0.035, 0.11, d_edge);
+    let crease = smoothstep(0.08, 0.22, n_edge);
+    let contour = sil.max(crease * 0.90) * (0.32 + 0.68 * depth_fade);
+
+    let tb = [
+        (vnoise(s(0.027, 83.1, 19.4)) - 0.5) * 4.8,
+        (vnoise(s(0.027, 11.7, 67.2)) - 0.5) * 4.8,
+    ];
+    let huv = [v_uv[0] + (tb[0] + 1.8) * tx, v_uv[1] + (tb[1] - 1.5) * ty];
+    let tc = [
+        (vnoise(s(0.023, 31.7, 94.2)) - 0.5) * 5.6,
+        (vnoise(s(0.023, 62.5, 14.8)) - 0.5) * 5.6,
+    ];
+    let huv2 = [v_uv[0] + (tc[0] - 1.6) * tx, v_uv[1] + (tc[1] + 1.4) * ty];
+    let hair = hair_edge(tex, huv, tx, ty).max(hair_edge(tex, huv2, tx, ty) * 0.64)
+        * (0.32 + 0.68 * depth_fade);
+
+    let ink = if depth > 0. {
+        let shade = 1. - c[2];
+        let hp = [sc[0] + tremor[0] * 1.1, sc[1] + tremor[1] * 1.1];
+        let th2 = [
+            (vnoise(s(0.029, 71.4, 23.8)) - 0.5) * 5.48,
+            (vnoise(s(0.029, 14.9, 89.3)) - 0.5) * 5.48,
+        ];
+        let hpb = [sc[0] + th2[0] + 1.5, sc[1] + th2[1] - 1.1];
+        let tooth = 0.70 + 0.60 * vnoise(s(0.09, 3.1, 19.7));
+        let tooth_b = 0.65 + 0.65 * vnoise(s(0.08, 43.7, 11.2));
+        let line = |v: f32| (fract(v * 0.13) - 0.5).abs() * 2.;
+        let (h1, h2) = (line(hp[0] + hp[1]), line(hp[0] - hp[1]));
+        let (h1b, h2b) = (line(hpb[0] + hpb[1]), line(hpb[0] - hpb[1]));
+        let w1 = mix(0.06, 0.21, smoothstep(0.24, 0.72, shade));
+        let w2 = mix(0.05, 0.18, smoothstep(0.54, 0.90, shade));
+        let stroke = |w: f32, v: f32| 1. - smoothstep(w - 0.05, w + 0.06, v);
+        let hatch1 = (stroke(w1, h1) * smoothstep(0.22, 0.44, shade * tooth))
+            .max(stroke(w1, h1b) * smoothstep(0.26, 0.48, shade * tooth_b) * 0.55);
+        let hatch2 = (stroke(w2, h2) * smoothstep(0.52, 0.76, shade * tooth))
+            .max(stroke(w2, h2b) * smoothstep(0.56, 0.80, shade * tooth_b) * 0.55);
+        let base_wash =
+            shade.powf(1.55) * 0.42 * (0.32 + 0.68 * depth_fade) * (0.86 + 0.28 * grain);
+        let hatch =
+            (hatch1 * 0.71).max(hatch2 * 0.96) * (0.32 + 0.68 * depth_fade) * (0.82 + 0.30 * grain);
+        base_wash
+            .max(hatch)
+            .max((contour * (0.82 + 0.18 * pressure)).max(hair))
+    } else {
+        let nb = l[3].max(r[3]).max(u[3].max(d[3]));
+        let nb_fade = 1. - ((nb - 0.22) * 2.28).clamp(0., 0.80);
+        (sil * (0.32 + 0.68 * nb_fade) * 0.90).max(hair)
+    };
+    ink.clamp(0., 0.94)
+}
+
+/// Both passes: ink coverage, rows top-down.
+pub fn draw(orient: Quat, w: usize, h: usize) -> Vec<f32> {
+    draw_shape(Shape::Donut, orient, w, h)
+}
+
+/// `draw` for any product object.
+pub fn draw_shape(shape: Shape, orient: Quat, w: usize, h: usize) -> Vec<f32> {
+    let prev = SHAPE.with(|s| s.replace(shape));
+    let g = gbuffer(&q_to_mat3(orient), w, h);
+    SHAPE.with(|s| s.set(prev));
+    style(&g, w, h)
+}
+
+/// The same pen on a flat card: a lit, camera-facing rounded rectangle in
+/// the G-buffer, so the style pass draws only its trembling contour and
+/// hairlines (a fully lit face takes no wash or hatching). `inset` leaves
+/// room for the tremor, which wanders a few pixels off the true edge.
+pub fn outline(w: usize, h: usize, radius: f32, inset: f32) -> Vec<f32> {
+    // Calm single pen stroke for common chrome: one line along the rounded
+    // rect with a gentle, low-frequency wobble and soft pressure. The full
+    // `style` pass (multiple sketch lines) is reserved for the donut.
+    let (hw, hh) = (w as f32 / 2. - inset, h as f32 / 2. - inset);
+    let r = radius.min(hw).min(hh).max(0.);
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let sc = [x as f32 + 0.5, y as f32 + 0.5];
+            let wob = (vnoise([sc[0] * 0.035, sc[1] * 0.035]) - 0.5) * 0.9;
+            let px = (sc[0] - w as f32 / 2.).abs() - (hw - r);
+            let py = (sc[1] - h as f32 / 2.).abs() - (hh - r);
+            let d = px.max(0.).hypot(py.max(0.)) + px.max(py).min(0.) - r + wob;
+            let pressure = 0.8 + 0.2 * vnoise([sc[0] * 0.05 + 5.7, sc[1] * 0.05 + 31.4]);
+            let ink = (1.25 - d.abs()).clamp(0., 1.) * pressure;
+            out[x + y * w] = ink.min(0.9);
+        }
+    }
+    out
+}
+
+/// A calm horizontal pen line across the middle of a `w`x`h` strip.
+pub fn rule(w: usize, h: usize) -> Vec<f32> {
+    let mut out = vec![0f32; w * h];
+    let mid = h as f32 / 2.;
+    for y in 0..h {
+        for x in 0..w {
+            let sc = [x as f32 + 0.5, y as f32 + 0.5];
+            let wob = (vnoise([sc[0] * 0.035, 3.1]) - 0.5) * 0.9;
+            let d = sc[1] - mid + wob;
+            let pressure = 0.8 + 0.2 * vnoise([sc[0] * 0.05 + 5.7, 31.4]);
+            out[x + y * w] = ((1.25 - d.abs()).clamp(0., 1.) * pressure).min(0.9);
+        }
+    }
+    out
+}
+
+/// The pen applied to a coverage mask (icons): the style pass's tremor and
+/// pressure, scaled to icon size, plus its faint offset hairline and grain.
+pub fn pen(mask: &[f32], w: usize, h: usize, wobble: f32) -> Vec<f32> {
+    let sample = |x: f32, y: f32| -> f32 {
+        let x = (x - 0.5).clamp(0., w as f32 - 1.);
+        let y = (y - 0.5).clamp(0., h as f32 - 1.);
+        let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let g = |x: usize, y: usize| mask[x + y * w];
+        mix(mix(g(x0, y0), g(x1, y0), fx), mix(g(x0, y1), g(x1, y1), fx), fy)
+    };
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let sc = [x as f32 + 0.5, y as f32 + 0.5];
+            let s = |k: f32, ox: f32, oy: f32| [sc[0] * k + ox, sc[1] * k + oy];
+            let t1 = [vnoise(s(0.11, 0., 0.)) - 0.5, vnoise(s(0.11, 17.3, 9.1)) - 0.5];
+            let t2 = [vnoise(s(0.34, 41.2, 3.7)) - 0.5, vnoise(s(0.34, 7.9, 53.1)) - 0.5];
+            let tremor = [
+                (t1[0] * 2.5 + t2[0] * 1.1) * wobble,
+                (t1[1] * 2.5 + t2[1] * 1.1) * wobble,
+            ];
+            let pressure = 0.42 + 1.15 * vnoise(s(0.096, 5.7, 31.4));
+            let grain = hash21([(sc[0] * 0.75).floor(), (sc[1] * 0.75).floor()]);
+            let line = sample(sc[0] + tremor[0], sc[1] + tremor[1]);
+            let hair = sample(sc[0] - tremor[1] + 0.7 * wobble, sc[1] + tremor[0] - 0.6 * wobble) * 0.45;
+            let ink = (line * (0.82 + 0.18 * pressure)).max(hair) * (0.86 + 0.28 * grain);
+            out[x + y * w] = ink.clamp(0., 0.94);
+        }
+    }
+    out
+}
+
+/// Spin state from donut.js: idle spin about (0.36, 0.93) at 0.32 rad/s,
+/// 0.011 rad of trackball rotation per pixel dragged, fling decay 0.32^dt.
+#[derive(Clone, Copy)]
+pub struct Spin {
+    pub orient: Quat,
+    axis: [f32; 2],
+    speed: f32,
+}
+
+pub const IDLE_SPEED: f32 = 0.32;
+
+impl Default for Spin {
+    fn default() -> Self {
+        Self {
+            orient: [1., 0., 0., 0.],
+            axis: [0.36, 0.93],
+            speed: IDLE_SPEED,
+        }
+    }
+}
+
+impl Spin {
+    pub fn tick(&mut self, dt: f32) {
+        let dt = dt.clamp(0., 0.05);
+        let ex = self.speed - IDLE_SPEED;
+        self.speed = if ex > 0.001 {
+            IDLE_SPEED + ex * 0.32f32.powf(dt)
+        } else {
+            IDLE_SPEED
+        };
+        self.orient = q_norm(q_mul(
+            q_axis_angle(self.axis[0], self.axis[1], 0., self.speed * dt),
+            self.orient,
+        ));
+    }
+
+    /// Screen-space drag (y down), as `pointermove` reports it.
+    pub fn drag(&mut self, dx: f32, dy: f32) {
+        let (ay, ax) = (dx * 0.011, dy * 0.011);
+        let mag = (ax * ax + ay * ay).sqrt();
+        if mag > 0.0005 && mag.is_finite() {
+            self.orient = q_norm(q_mul(
+                q_axis_angle(ax / mag, ay / mag, 0., mag),
+                self.orient,
+            ));
+        }
+    }
+
+    /// Fling with the drag's recent velocity in pixels per second.
+    pub fn release(&mut self, vx: f32, vy: f32) {
+        let (ay, ax) = (vx * 0.011, vy * 0.011);
+        let mag = (ax * ax + ay * ay).sqrt();
+        if mag > 0.002 && mag.is_finite() {
+            self.axis = [ax / mag, ay / mag];
+            self.speed = mag.clamp(IDLE_SPEED, 14.);
+        } else {
+            self.speed = IDLE_SPEED;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_contour_hatch_and_clear_paper() {
+        let orient = q_norm(q_mul(q_axis_angle(1., 0., 0., 0.9), [1., 0., 0., 0.]));
+        let a = draw(orient, 96, 96);
+        assert!(a.iter().all(|v| v.is_finite() && (0. ..=0.94).contains(v)));
+        // Corners are paper; the drawing has solid strokes and light areas.
+        assert_eq!(a[0], 0.);
+        assert!(a.iter().filter(|v| **v > 0.6).count() > 150);
+        assert!(a.iter().filter(|v| **v > 0. && **v < 0.2).count() > 150);
+    }
+
+    #[test]
+    fn spin_matches_donut_js_motion() {
+        let mut s = Spin::default();
+        s.release(1000., 0.);
+        assert!((s.speed - 11.).abs() < 1e-3);
+        for _ in 0..200 {
+            s.tick(0.05);
+        }
+        assert_eq!(s.speed, IDLE_SPEED);
+        s.drag(f32::NAN, 3.);
+        assert!(s.orient.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[cfg(test)]
+mod preview {
+    /// `cargo test ink_png -- --ignored` prints the frame as hex PNG.
+    #[test]
+    #[ignore]
+    fn ink_png() {
+        let orient = super::q_norm(super::q_axis_angle(0.8, 0.6, 0., 0.9));
+        let n = 400;
+        let a = super::draw(orient, n, n);
+        let img = image::GrayImage::from_fn(n as u32, n as u32, |x, y| {
+            image::Luma([(255. * (1. - a[x as usize + y as usize * n] * (1. - 0.067))) as u8])
+        });
+        // Printed as hex so the preview survives hosted test runs.
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let hex: String = png
+            .into_inner()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        println!("INKPNG {hex}");
+    }
+}
+
+#[cfg(test)]
+mod shape_preview {
+    /// `INK_SHAPES_DIR=… cargo test ink_shapes -- --ignored` writes one PNG per object.
+    #[test]
+    #[ignore]
+    fn ink_shapes() {
+        let dir = std::env::var("INK_SHAPES_DIR").unwrap_or_else(|_| "/tmp".into());
+        for shape in super::Shape::ALL {
+            let o = shape.spin(0.7);
+            let a = super::draw_shape(shape, o, 160, 160);
+            let img = image::GrayImage::from_fn(160, 160, |x, y| image::Luma([255 - (a[(y * 160 + x) as usize] * 255.) as u8]));
+            let mut png = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let hex: String = png.into_inner().iter().map(|b| format!("{b:02x}")).collect();
+            println!("SHAPE {dir}/{shape:?}.png {hex}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod perf {
+    #[test]
+    #[ignore]
+    fn ink_perf() {
+        for n in [40usize, 60, 160] {
+            for shape in super::Shape::ALL {
+                let t = std::time::Instant::now();
+                for i in 0..36 {
+                    let _ = super::draw_shape(shape, shape.spin(i as f32 * 0.17), n, n);
+                }
+                println!("PERF {n}px {shape:?} 36 frames {:?}", t.elapsed());
+            }
+        }
+    }
+}

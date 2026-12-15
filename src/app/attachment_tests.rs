@@ -7,6 +7,177 @@ fn photo() -> SessionImage {
     SessionImage::new("image/jpeg", vec![1, 2, 3])
 }
 
+fn video() -> SessionImage {
+    SessionImage::new("video/mp4", b"\0\0\0\x18ftypisom\0\0\0\0isommp42".to_vec())
+}
+
+#[gpui::test]
+fn video_picker_keeps_valid_items_and_sends_without_image_decoding(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx);
+    let id = video().id;
+    let badge = Box::leak(format!("video-{id}").into_boxed_str());
+    let viewer = Box::leak(format!("open-photo-{id}").into_boxed_str());
+    view.update(cx, |app, cx| {
+        app.session.phase = ConnectionPhase::Connected;
+        app.session.session_id = Some("videos".into());
+        app.session.is_processing = false;
+        app.attach.target = Some(app.active_tab);
+        app.on_media(media::picker_status(4), cx);
+        app.on_media(
+            Event::Attachment(SessionImage::new("video/mp4", vec![0])),
+            cx,
+        );
+        assert!(app.attach.pending.is_empty());
+        app.on_media(Event::Attachment(video()), cx);
+        app.on_media(media::picker_status(1), cx);
+        assert_eq!(app.attach.pending, vec![video()]);
+        assert!(app.attach.target.is_none());
+    });
+    crate::app::navigation_coverage::draw(cx);
+    assert!(cx.debug_bounds(badge).is_some());
+    assert!(cx.debug_bounds(viewer).is_none());
+    view.read_with(cx, |app, _| {
+        assert!(!app.attach.thumbs.0.borrow().contains_key(&id))
+    });
+    tap(cx, "send");
+    view.read_with(cx, |app, _| {
+        let prompt = app.session.transcript.last().unwrap();
+        assert_eq!(prompt.text, "Video attached.");
+        assert_eq!(app.session.images_for(prompt.id), &[video()]);
+        assert!(app.attach.pending.is_empty());
+        assert!(!app.attach.thumbs.0.borrow().contains_key(&id));
+    });
+}
+
+#[gpui::test]
+fn mixed_video_draft_supports_removal_and_busy_send(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx);
+    view.update(cx, |app, cx| {
+        app.attach.pending = vec![video(), photo()];
+        cx.notify();
+    });
+    tap(cx, "attachment-0");
+    view.update(cx, |app, cx| {
+        assert_eq!(app.attach.pending, vec![photo()]);
+        app.attach.pending.push(video());
+        app.session.phase = ConnectionPhase::Connected;
+        app.session.session_id = Some("busy".into());
+        app.session.is_processing = true;
+        app.send_draft(cx);
+        let prompt = app.session.transcript.last().unwrap();
+        assert!(prompt.is_queued);
+        assert_eq!(prompt.text, "Photos and videos attached.");
+        assert_eq!(app.session.images_for(prompt.id), &[photo(), video()]);
+        assert!(app.attach.pending.is_empty());
+    });
+}
+
+fn composer_edit_menu(view: &gpui::Entity<MobileApp>, cx: &mut gpui::VisualTestContext) {
+    // First focus reserves space for the preview keyboard and moves the
+    // composer. Dispatch the GPUI double-tap result at its settled position.
+    // The portable recognizer uses wall time, so drawing this full app twice
+    // between raw taps can exceed its interval on a loaded parallel runner.
+    tap(cx, "composer-input");
+    view.update(cx, |app, cx| {
+        app.inset_anim = None;
+        cx.notify();
+    });
+    crate::app::navigation_coverage::draw(cx);
+    let position = cx.debug_bounds("composer-input").unwrap().center();
+    cx.update(|window, _| window.set_emulate_touch_from_mouse(false));
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: gpui::MouseButton::Left, position, modifiers: Default::default(),
+        click_count: 2, first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        button: gpui::MouseButton::Left, position, modifiers: Default::default(), click_count: 2,
+    });
+    cx.update(|window, _| window.set_emulate_touch_from_mouse(true));
+    crate::app::navigation_coverage::draw(cx);
+    assert!(cx.debug_bounds("composer-edit-menu").is_some(), "double tap opens edit menu");
+    // This is the exact item list consumed by the renderer, not a second test
+    // menu. Hit-test both real controls as well as asserting no extra items.
+    assert_eq!(crate::text_input::COMPOSER_EDIT_ITEMS, [
+        ("composer-paste", "Paste"), ("composer-select-all", "Select All"),
+    ]);
+    for (selector, _) in crate::text_input::COMPOSER_EDIT_ITEMS {
+        assert!(cx.debug_bounds(selector).is_some());
+    }
+}
+
+#[gpui::test]
+fn composer_paste_menu_inserts_clipboard_text_at_caret_and_selects_all(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let (view, cx) = mount(cx);
+    let composer = view.read_with(cx, |app, _| app.composer.clone());
+    composer.update(cx, |input, cx| input.set_text("before after", cx));
+    cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("🦀\ntext ".into())));
+    composer_edit_menu(&view, cx);
+    cx.update(|window, cx| composer.update(cx, |input, cx| {
+        input.set_selected_text_range(7..7, window, cx);
+    }));
+    tap(cx, "composer-paste");
+    view.read_with(cx, |app, cx| {
+        assert_eq!(app.composer.read(cx).text(), "before 🦀\ntext after");
+        assert!(app.attach.pending.is_empty());
+    });
+    crate::app::navigation_coverage::draw(cx);
+    assert!(cx.debug_bounds("composer-edit-menu").is_none());
+    composer_edit_menu(&view, cx);
+    tap(cx, "composer-select-all");
+    composer.read_with(cx, |input, _| assert_eq!(input.selected_text(), input.text()));
+}
+
+#[gpui::test]
+fn composer_paste_menu_attaches_bounded_clipboard_image_and_enforces_four_photo_cap(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx);
+    for index in 0..5 {
+        let pixels = image::RgbImage::from_pixel(1600, 16, image::Rgb([index * 40, 45, 90]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(pixels).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes.into_inner());
+        let mut clipboard = gpui::ClipboardItem::new_image(&image);
+        // Images take priority over accompanying filenames/URLs.
+        clipboard.entries.push("do not paste this filename".to_string().into());
+        cx.update(|_, cx| cx.write_to_clipboard(clipboard));
+        composer_edit_menu(&view, cx);
+        tap(cx, "composer-paste");
+        cx.run_until_parked();
+        crate::app::navigation_coverage::draw(cx);
+        assert!(cx.debug_bounds("composer-edit-menu").is_none(), "Paste closes the edit menu");
+        view.read_with(cx, |app, cx| {
+            assert_eq!(app.attach.pending.len(), (index as usize + 1).min(MAX_ATTACHMENTS), "paste {index}");
+            assert!(app.composer.read(cx).text().is_empty());
+            for photo in &app.attach.pending {
+                assert_eq!(photo.media_type, "image/jpeg");
+                assert!(photo.bytes.len() <= crate::composer_clipboard::MAX_PHOTO_BYTES);
+                let decoded = image::load_from_memory(&photo.bytes).unwrap();
+                assert!(decoded.width() <= 1440 && decoded.height() <= 1440);
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn composer_paste_menu_long_press_opens_same_two_items_even_with_empty_clipboard(cx: &mut TestAppContext) {
+    let (_, cx) = mount(cx);
+    tap(cx, "composer-input");
+    crate::app::navigation_coverage::draw(cx);
+    let bounds = cx.debug_bounds("composer-input").unwrap();
+    // The touch target includes the input's padding, not just painted glyphs.
+    let position = gpui::point(bounds.center().x, bounds.origin.y + px(2.));
+    cx.simulate_event(gpui::LongPressEvent {
+        phase: gpui::TouchPhase::Started, start_position: position, position,
+    });
+    crate::app::navigation_coverage::draw(cx);
+    assert!(cx.debug_bounds("composer-edit-menu").is_some());
+    assert!(cx.debug_bounds("composer-paste").is_some());
+    assert!(cx.debug_bounds("composer-select-all").is_some());
+    tap(cx, "composer-paste");
+    crate::app::navigation_coverage::draw(cx);
+    assert!(cx.debug_bounds("composer-edit-menu").is_none());
+}
+
 #[gpui::test]
 fn photo_only_send_attaches_to_prompt_and_clears_draft(cx: &mut TestAppContext) {
     let (view, cx) = mount(cx);
@@ -46,11 +217,11 @@ fn late_picker_result_stays_with_parked_tab_and_signout_drops_it(cx: &mut TestAp
         app.attach.target = Some(app.active_tab);
         app.park_active(cx);
         app.active_tab = 42;
-        app.on_media(Event::Image(photo()), cx);
+        app.on_media(Event::Attachment(photo()), cx);
         assert!(app.attach.pending.is_empty());
         assert_eq!(app.parked.last().unwrap().attachments, vec![photo()]);
         app.clear_attachments();
-        app.on_media(Event::Image(photo()), cx);
+        app.on_media(Event::Attachment(photo()), cx);
         assert!(app.attach.pending.is_empty());
     });
 }
@@ -85,6 +256,19 @@ fn assistant_image_only_row_has_a_visible_inline_preview(cx: &mut TestAppContext
         assert!(app.attach.thumbs.0.borrow().get(&id).is_some_and(|thumb| matches!(thumb, Thumb::Ready(_))),
             "generated PNG must decode into a render image, not stay a placeholder");
     });
+    tap(cx, Box::leak(format!("open-photo-{id}").into_boxed_str()));
+    cx.run_until_parked();
+    crate::app::navigation_coverage::draw(cx);
+    let fitted = cx.debug_bounds("viewer-bitmap").unwrap().size;
+    assert_eq!(fitted, cx.debug_bounds("viewer-viewport").unwrap().size);
+    assert!(fitted.height > px(0.));
+    tap(cx, "viewer-zoom");
+    crate::app::navigation_coverage::draw(cx);
+    let enlarged = cx.debug_bounds("viewer-bitmap").unwrap().size;
+    assert!(enlarged.width > fitted.width && enlarged.height > fitted.height);
+    view.read_with(cx, |app, _| assert_eq!(app.attach.viewer.as_ref().unwrap().zoom, 2.0));
+    tap(cx, "viewer-close");
+    view.read_with(cx, |app, _| assert!(app.attach.viewer.is_none()));
 }
 
 #[gpui::test]
