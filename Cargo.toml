@@ -12,14 +12,14 @@ license = "MIT"
 gpui = { git = "https://github.com/1jehuang/gpui", rev = "4dee1c9cbc541b4011f55d20217728ab7cb4156c" }
 gpui_platform = { git = "https://github.com/1jehuang/gpui", rev = "4dee1c9cbc541b4011f55d20217728ab7cb4156c" }
 jcode-mobile-core = { path = "crates/jcode-mobile-core" }
-jcode-core = { git = "https://github.com/xenking/jcode", rev = "7ef008235d6e1a5c497e2bc8b8413d04951e011e" }
-jcode-sdk = { git = "https://github.com/xenking/jcode", rev = "7ef008235d6e1a5c497e2bc8b8413d04951e011e", features = ["ssh-native"] }
-jcode-harness-api = { git = "https://github.com/xenking/jcode", rev = "7ef008235d6e1a5c497e2bc8b8413d04951e011e" }
-jcode-voice = { git = "https://github.com/xenking/jcode", rev = "7ef008235d6e1a5c497e2bc8b8413d04951e011e", default-features = false }
-jcode-compaction-core = { git = "https://github.com/xenking/jcode", rev = "7ef008235d6e1a5c497e2bc8b8413d04951e011e" }
+jcode-core = { git = "https://github.com/xenking/jcode", rev = "711df64e016b8ad3ab168e33ac806e89ba58872a" }
+jcode-sdk = { git = "https://github.com/xenking/jcode", rev = "711df64e016b8ad3ab168e33ac806e89ba58872a", features = ["ssh-native"] }
+jcode-harness-api = { git = "https://github.com/xenking/jcode", rev = "711df64e016b8ad3ab168e33ac806e89ba58872a" }
+jcode-voice = { git = "https://github.com/xenking/jcode", rev = "711df64e016b8ad3ab168e33ac806e89ba58872a", default-features = false }
+jcode-compaction-core = { git = "https://github.com/xenking/jcode", rev = "711df64e016b8ad3ab168e33ac806e89ba58872a" }
 # This source matches the fork's renderer, but uses Mobile's GPUI 0.2.2.
-jcode-gpui-components = { git = "https://github.com/1jehuang/jcode", rev = "3cfcccca63d7eb20ec082931964bf35c00a71dd2" }
-jcode-tool-types = { git = "https://github.com/xenking/jcode", rev = "7ef008235d6e1a5c497e2bc8b8413d04951e011e" }
+jcode-gpui-components = { git = "https://github.com/xenking/jcode", rev = "3cfcccca63d7eb20ec082931964bf35c00a71dd2" }
+jcode-tool-types = { git = "https://github.com/xenking/jcode", rev = "711df64e016b8ad3ab168e33ac806e89ba58872a" }
 
 [package]
 name = "jcode-mobile"
