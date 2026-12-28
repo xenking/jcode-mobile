@@ -303,7 +303,10 @@ impl MobileApp {
         let preview = preview_tab.is_some();
         let environments = self.composer_environments(session, computer, preview_tab, window, cx);
         let mut facts = Labels::for_session(session, computer);
-        if hosted {
+        if self.account.as_ref().is_some_and(jcode_mobile_core::direct::is_direct) {
+            facts.runtime = None;
+            facts.machine = Machine::Named("Your computer");
+        } else if hosted {
             facts.runtime = Some(Runtime::Serverless);
             facts.machine = Machine::Empty;
             facts.provider = provider_label(session.provider_name.as_deref());
@@ -853,6 +856,29 @@ mod tests {
     }
 
     const COMPUTER: &[&str] = &["pill-runtime", "pill-machine", "pill-model", "pill-account"];
+
+    #[gpui::test]
+    fn paired_session_shows_the_computer_without_a_cloud_runtime(cx: &mut TestAppContext) {
+        let (view, cx) = mount(cx);
+        view.update(cx, |app, cx| {
+            app.account = Some(jcode_mobile_core::Account {
+                api_key: "fixture".into(),
+                api_base: "direct+https://computer.example.ts.net:8443".into(),
+                email: None,
+                name: None,
+                given_name: None,
+            });
+            app.session.phase = ConnectionPhase::Connected;
+            app.session.session_id = Some("paired-session".into());
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("pill-runtime").is_none());
+        tap(cx, "pill-machine");
+        view.read_with(cx, |app, _| {
+            assert_eq!(app.test_toast(), Some("Execution machine: Your computer"));
+        });
+    }
 
     #[gpui::test]
     fn new_cloud_chat_only_shows_its_own_selection_or_receipt(cx: &mut TestAppContext) {

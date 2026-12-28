@@ -2783,6 +2783,11 @@
       "coverage": [
         {
           "kind": "hit_tested",
+          "note": "A paired session renders no Cloud runtime badge. Tapping the machine chip identifies the paired computer.",
+          "tests": ["src/app/composer_context.rs::tests::paired_session_shows_the_computer_without_a_cloud_runtime"]
+        },
+        {
+          "kind": "hit_tested",
           "note": "A repo tap focuses the editor with a display-only folder and machine until the computer is verified. Fork and Home do not announce a pending folder. Disabled Send does not queue the draft.",
           "tests": [
             "src/app/recent_dirs_tests.rs::tap_live_repo_in_new_tab_starts_instead_of_resuming",
