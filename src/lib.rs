@@ -15,6 +15,7 @@ mod icons;
 mod ink;
 mod spin_math;
 mod ink_border;
+mod inline_zoom;
 mod ios_ext;
 mod labels;
 mod markdown;
@@ -25,6 +26,8 @@ mod perf;
 mod scroll_follow;
 mod share;
 mod sim_keyboard;
+mod platform;
+mod session_scene;
 mod stream_reveal;
 mod swipe;
 mod system;
@@ -32,7 +35,6 @@ mod tabs;
 mod text_input;
 mod text_selection;
 mod theme;
-mod tool_output;
 mod tool_summary;
 mod transcript_notice;
 mod voice_capture;
@@ -66,8 +68,15 @@ pub(crate) struct Assets;
 impl gpui::AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(match path {
+            "icons/plus.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/plus.svg"))),
+            "icons/camera.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/camera.svg"))),
+            "icons/gallery.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/gallery.svg"))),
+            "icons/file.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/file.svg"))),
+            "icons/play.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/play.svg"))),
+            "icons/arrow-up.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../assets/icons/arrow-up.svg"
+            ))),
             "icons/arrow-down.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/arrow-down.svg"))),
-            "icons/arrow-up.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/arrow-up.svg"))),
             "icons/backspace.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/backspace.svg"))),
             "icons/check.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/check.svg"))),
             "icons/checkbox.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/checkbox.svg"))),
@@ -78,17 +87,23 @@ impl gpui::AssetSource for Assets {
             "icons/chevron-up.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/chevron-up.svg"))),
             "icons/close.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/close.svg"))),
             "icons/cloud.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/cloud.svg"))),
+            "icons/laptop.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/laptop.svg"))),
+            "icons/git-branch.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../assets/icons/git-branch.svg"
+            ))),
+            "icons/refresh.svg" => {
+                Some(Cow::Borrowed(include_bytes!("../assets/icons/refresh.svg")))
+            }
+            "icons/microphone.svg" => Some(Cow::Borrowed(include_bytes!(
+                "../assets/icons/microphone.svg"
+            ))),
             "icons/cloud-off.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/cloud-off.svg"))),
             "icons/dot.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/dot.svg"))),
-            "icons/git-branch.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/git-branch.svg"))),
             "icons/hand.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/hand.svg"))),
             "icons/info.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/info.svg"))),
             "icons/mail.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/mail.svg"))),
             "icons/menu.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/menu.svg"))),
-            "icons/mic.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/mic.svg"))),
             "icons/minus.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/minus.svg"))),
-            "icons/plus.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/plus.svg"))),
-            "icons/refresh.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/refresh.svg"))),
             "icons/ring.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/ring.svg"))),
             "icons/search.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/search.svg"))),
             "icons/settings.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/settings.svg"))),
@@ -97,13 +112,18 @@ impl gpui::AssetSource for Assets {
             "icons/stop.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/stop.svg"))),
             "icons/swap.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/swap.svg"))),
             "icons/warning.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/warning.svg"))),
-            "icons/laptop.svg" => Some(Cow::Borrowed(include_bytes!("../assets/icons/laptop.svg"))),
             _ => None,
         })
     }
 
     fn list(&self, _path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
         Ok(vec![
+            "icons/plus.svg".into(),
+            "icons/camera.svg".into(),
+            "icons/gallery.svg".into(),
+            "icons/file.svg".into(),
+            "icons/play.svg".into(),
+            "icons/microphone.svg".into(),
             "icons/arrow-down.svg".into(),
             "icons/arrow-up.svg".into(),
             "icons/backspace.svg".into(),
@@ -123,13 +143,12 @@ impl gpui::AssetSource for Assets {
             "icons/info.svg".into(),
             "icons/mail.svg".into(),
             "icons/menu.svg".into(),
-            "icons/mic.svg".into(),
             "icons/minus.svg".into(),
-            "icons/plus.svg".into(),
             "icons/refresh.svg".into(),
             "icons/ring.svg".into(),
             "icons/search.svg".into(),
             "icons/settings.svg".into(),
+            "icons/laptop.svg".into(),
             "icons/shift.svg".into(),
             "icons/spinner.svg".into(),
             "icons/stop.svg".into(),
@@ -247,7 +266,7 @@ pub extern "system" fn Java_org_jcode_mobile_JcodeActivity_nativeConfigureDebugD
 }
 
 pub fn run() {
-    run_with_application(gpui_platform::application);
+    run_with_application(|| platform::application(gpui_platform::current_platform(false)));
 }
 
 /// Android's NativeActivity glue enters the exact same app and renderer.
@@ -256,7 +275,9 @@ pub fn run() {
 fn android_main(app: gpui_platform::android_activity::AndroidApp) {
     android_logging::init();
     log::info!("jcode-mobile: shared GPUI NativeActivity bootstrap");
-    run_with_application(|| gpui_platform::android_application(app));
+    run_with_application(|| {
+        platform::application(std::rc::Rc::new(gpui_platform::android::AndroidPlatform::new(app)))
+    });
 }
 
 #[cfg(target_os = "android")]
@@ -301,41 +322,46 @@ mod android_logging {
     }
 }
 
-fn run_with_application(make_application: impl FnOnce() -> gpui::Application) {
+fn run_with_application(make_application: impl FnOnce() -> (gpui::Application, platform::PanInput)) {
+    // Desktop fixtures must be offline even before MobileApp::new:
+    // diagnostics and the pending-crash uploader can read saved credentials.
+    let offline_demo = !cfg!(any(target_os = "ios", target_os = "android"))
+        && std::env::var_os("JCODE_MOBILE_DEMO").is_some();
+    let notification_demo = offline_demo
+        && std::env::var("JCODE_MOBILE_DEMO").as_deref() == Ok("notifications");
     let _ = jcode_mobile_core::timing::process_start();
     // Open the opt-in local sink before input arrives, not on the first scroll.
     let _ = perf::start();
-    if std::env::var_os("JCODE_VOICE_DEMO").is_some() {
+    if !offline_demo && std::env::var_os("JCODE_VOICE_DEMO").is_some() {
         voice_demo::run();
         return;
     }
-    // First thing: capture panics to disk, upload last run's report in the background.
-    let crash_path = jcode_mobile_core::crash::default_path();
-    jcode_mobile_core::crash::install_hook(crash_path.clone());
-    if !android_debug_demo_enabled() {
-        jcode_mobile_core::diagnostics::start();
-        std::thread::spawn(move || {
-            let account = jcode_mobile_core::cloud::AccountStore::default_location().load();
-            // Open SSH and a ready API channel while the UI loads, so the first
-            // connect skips every network round trip when the machine is awake.
-            if let Some(account) = &account
-                && std::env::var_os("JCODE_MOBILE_DEMO").is_none()
-                && !android_debug_demo_enabled()
-            {
-                jcode_mobile_core::timing::timed("app prewarm", || {
-                    jcode_mobile_core::cloud::prewarm(account)
-                });
-            }
-            if let Err(e) = jcode_mobile_core::crash::upload_pending(&crash_path, account.as_ref())
-            {
-                log::warn!("jcode-mobile: crash upload failed: {e}");
-            }
-        });
+    if !offline_demo {
+        // Don't let an offline demo panic replace a report uploaded on a later launch.
+        let crash_path = jcode_mobile_core::crash::default_path();
+        jcode_mobile_core::crash::install_hook(crash_path.clone());
+        // On iOS the active login starts these only after a separate opt-in.
+        if !cfg!(target_os = "ios") && !android_debug_demo_enabled() {
+            jcode_mobile_core::diagnostics::start();
+            std::thread::spawn(move || {
+                let account = jcode_mobile_core::cloud::AccountStore::default_location().load();
+                // Startup may go straight to a computer. Don't dial SSH until
+                // discovery selects Cloud or the user explicitly asks for it.
+                if let Err(e) = jcode_mobile_core::crash::upload_pending(&crash_path, account.as_ref())
+                {
+                    log::warn!("jcode-mobile: crash upload failed: {e}");
+                }
+            });
+        }
     }
-    let application = make_application().with_assets(Assets);
+    let (application, pan_input) = make_application();
+    let application = application.with_assets(Assets);
     // jcode:// deep links (share extension, Shortcuts, Live Activity taps).
-    application.on_open_urls(ios_ext::handle_urls);
-    application.run(|cx: &mut App| {
+    if !notification_demo {
+        application.on_open_urls(ios_ext::handle_urls);
+    }
+    application.run(move |cx: &mut App| {
+        cx.set_global(pan_input);
         jcode_mobile_core::timing::stage(
             "app launched",
             jcode_mobile_core::timing::process_start().elapsed(),
@@ -398,6 +424,10 @@ fn run_with_application(make_application: impl FnOnce() -> gpui::Application) {
                     let mut app = MobileApp::new(safe, window, cx);
                     if !cfg!(any(target_os = "ios", target_os = "android")) {
                         app.device = Some((w, h));
+                        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                        if notification_demo {
+                            app.seed_notification_demo(cx);
+                        }
                         if let Ok(demo) = std::env::var("JCODE_MOBILE_DEMO").as_deref()
                             && demo.starts_with("todos")
                         {
@@ -424,7 +454,7 @@ fn run_with_application(make_application: impl FnOnce() -> gpui::Application) {
         )
         .expect("open window");
         // Dev hook: JCODE_MOBILE_OPEN_URL=jcode://new?text=hi simulates a deep link.
-        if let Ok(url) = std::env::var("JCODE_MOBILE_OPEN_URL") {
+        if !notification_demo && let Ok(url) = std::env::var("JCODE_MOBILE_OPEN_URL") {
             ios_ext::handle_urls(vec![url]);
         }
         log::info!("jcode-mobile: window opened");

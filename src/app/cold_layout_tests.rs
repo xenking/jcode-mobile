@@ -30,6 +30,258 @@ fn long_entry(index: usize) -> TranscriptEntry {
     }
 }
 
+fn tool_group(count: usize) -> TranscriptEntry {
+    TranscriptEntry {
+        id: 0,
+        role: Role::Assistant,
+        text: String::new(),
+        reasoning: String::new(),
+        tool_calls: (0..count)
+            .map(|index| jcode_mobile_core::ToolCall {
+                id: format!("group-{index}"),
+                name: "read".into(),
+                preview: None,
+                input: format!(
+                    r#"{{"path":"src/fixture_{index}.rs","intent":"Inspect fixture {index}"}}"#
+                ),
+                output: "A tool output line.\n".repeat(15),
+                status: jcode_mobile_core::ToolStatus::Succeeded,
+            })
+            .collect(),
+        is_streaming: false,
+        is_queued: false,
+    }
+}
+
+#[gpui::test]
+#[ignore = "same-process GPUI draw comparison, not device presentation times"]
+fn benchmark_grouped_tools_and_history_prepend(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    let (view, cx) = mount(cx);
+    for disabled in [true, false, false, true] {
+        let chat = vec![tool_group(320)];
+        // The test context can draw while processing notify(), not only at draw().
+        let start = Instant::now();
+        view.update(cx, |app, cx| {
+            app.session.phase = ConnectionPhase::Connected;
+            app.follow = true;
+            app.session.transcript = chat;
+            app.transcript_heights = Default::default();
+            app.disable_transcript_windowing = disabled;
+            cx.notify();
+        });
+        draw(cx);
+        let cold = start.elapsed();
+        let header = cx.debug_bounds("tool-group-319").unwrap();
+        let start = Instant::now();
+        for frame in 0..16 {
+            view.update(cx, |app, cx| {
+                app.follow = false;
+                let max = app.transcript_scroll.max_offset().y;
+                app.transcript_scroll
+                    .set_offset(point(px(0.), -max * (frame as f32 / 15.)));
+                cx.notify();
+            });
+            draw(cx);
+        }
+        let scroll_ms = start.elapsed().as_secs_f64() * 1000. / 16.;
+        view.update(cx, |app, cx| {
+            app.session.transcript = (8..256).map(long_entry).collect();
+            app.transcript_scroll.set_offset(point(px(0.), px(0.)));
+            app.transcript_heights = Default::default();
+            cx.notify();
+        });
+        draw(cx);
+        let earlier: Vec<_> = (0..8).map(long_entry).collect();
+        let start = Instant::now();
+        view.update(cx, |app, cx| {
+            app.session.transcript.splice(..0, earlier);
+            cx.notify();
+        });
+        draw(cx);
+        let prepend = start.elapsed();
+        let built = view.read_with(cx, |app, _| app.rendered_transcript_rows);
+        eprintln!(
+            "windowing={} 320 tools: cold={:.2}ms header={:?} scroll mean={scroll_ms:.2}ms; prepend 8 to 248 x 4096B={:.2}ms ({built} built)",
+            !disabled,
+            cold.as_secs_f64() * 1000.,
+            header.size.height,
+            prepend.as_secs_f64() * 1000.
+        );
+    }
+}
+
+#[gpui::test]
+fn inline_html_replaces_only_the_successful_header_and_scrolls_with_the_chat(
+    cx: &mut TestAppContext,
+) {
+    use jcode_mobile_core::inline_html::{NAME, RECEIPT};
+    let (view, cx) = mount(cx);
+    let mut card = tool_group(3);
+    card.id = 1000;
+    let call = &mut card.tool_calls[1];
+    call.name = NAME.into();
+    call.input =
+        serde_json::json!({"title":"XPS","html":"<button>Map</button>".repeat(1400)}).to_string();
+    call.output = RECEIPT.into();
+    call.status = ToolStatus::Running;
+    super::super::inline_html::TEST_READER.set(true);
+    view.update(cx, |app, cx| {
+        app.session.phase = ConnectionPhase::Connected;
+        app.follow = true;
+        app.session.transcript = (0..35)
+            .map(|i| {
+                let mut row = long_entry(i);
+                row.reasoning.clear();
+                row.text = format!("Earlier row {i}: {}", "memory map ".repeat(10));
+                row
+            })
+            .chain(std::iter::once(card))
+            .collect();
+        cx.notify();
+    });
+    draw(cx);
+    let id = "html-preview-group-1";
+    assert!(cx.debug_bounds(id).is_none());
+    assert!(cx.debug_bounds("tool-group-1").is_some());
+    let update = |cx: &mut VisualTestContext, status| {
+        view.update(cx, |app, cx| {
+            app.session.transcript.last_mut().unwrap().tool_calls[1].status = status;
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+    };
+    update(cx, ToolStatus::Succeeded);
+    let bounds = cx.debug_bounds(id).expect("visible completed preview");
+    assert!(bounds.size.width > px(250.) && bounds.size.height > px(220.));
+    assert!(cx.debug_bounds("tool-group-0").unwrap().bottom() <= bounds.top());
+    assert!(cx.debug_bounds("tool-group-2").unwrap().top() >= bounds.bottom());
+    assert!(cx.debug_bounds("tool-group-1").is_none());
+    // An interactive card must yield vertical pans to the transcript. Starting
+    // on its bitmap must not open the reader or snap back to the newest row.
+    use super::super::navigation_coverage::touch_at;
+    let start = bounds.center();
+    let before = view.read_with(cx, |app, _| app.transcript_scroll.offset().y);
+    touch_at(cx, 1, gpui::TouchPhase::Started, start);
+    for step in 1..=5 {
+        touch_at(
+            cx,
+            1,
+            gpui::TouchPhase::Moved,
+            point(start.x, start.y + px(20. * step as f32)),
+        );
+    }
+    touch_at(
+        cx,
+        1,
+        gpui::TouchPhase::Cancelled,
+        point(start.x, start.y + px(100.)),
+    );
+    draw(cx);
+    view.read_with(cx, |app, _| {
+        assert!(!app.follow);
+        assert!(app.transcript_scroll.offset().y > before + px(45.));
+    });
+    view.update(cx, |app, cx| {
+        app.follow = false;
+        app.transcript_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    assert!(cx.debug_bounds(id).is_none());
+    view.update(cx, |app, cx| {
+        app.follow = true;
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    assert_eq!(cx.debug_bounds(id), Some(bounds));
+    update(cx, ToolStatus::Failed("not ready".into()));
+    assert!(cx.debug_bounds(id).is_none());
+    assert!(cx.debug_bounds("tool-group-1").is_some());
+    super::super::inline_html::TEST_READER.set(false);
+}
+
+#[gpui::test]
+fn grouped_tools_match_full_layout_and_tap_targets(cx: &mut TestAppContext) {
+    use super::super::navigation_coverage::tap;
+    const COUNT: usize = 128;
+    let (view, cx) = mount(cx);
+    let selectors: Vec<&'static str> = (0..COUNT)
+        .map(|i| &*Box::leak(format!("tool-group-{i}").into_boxed_str()))
+        .collect();
+    let metrics = |cx: &mut VisualTestContext| {
+        view.read_with(cx, |app, _| {
+            let scroll = &app.transcript_scroll;
+            (scroll.bounds(), scroll.max_offset(), scroll.offset())
+        })
+    };
+    let compare = |cx: &mut VisualTestContext| {
+        let expected = metrics(cx);
+        let materialized: Vec<_> = selectors.iter().map(|id| cx.debug_bounds(id)).collect();
+        assert!(materialized.iter().flatten().count() < COUNT / 2);
+        view.update(cx, |app, cx| {
+            app.disable_transcript_windowing = true;
+            cx.notify();
+        });
+        draw(cx);
+        assert_eq!(metrics(cx), expected);
+        for (selector, actual) in selectors.iter().zip(materialized) {
+            let full = cx.debug_bounds(selector).unwrap();
+            if full.intersects(&expected.0) || actual.is_some() {
+                assert_eq!(actual, Some(full), "{selector} at {:?}", expected.2);
+            }
+        }
+        view.update(cx, |app, cx| {
+            app.disable_transcript_windowing = false;
+            cx.notify();
+        });
+        draw(cx);
+    };
+    view.update(cx, |app, cx| {
+        app.session.phase = ConnectionPhase::Connected;
+        app.follow = true;
+        app.session.transcript = vec![tool_group(COUNT)];
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("tool-group-127").is_some());
+    assert!(cx.debug_bounds("tool-group-0").is_none());
+    compare(cx);
+    for fraction in [0., 1., 0.5] {
+        view.update(cx, |app, cx| {
+            app.follow = false;
+            let max = app.transcript_scroll.max_offset().y;
+            app.transcript_scroll
+                .set_offset(point(px(0.), -max * fraction));
+            cx.notify();
+        });
+        draw(cx);
+        compare(cx);
+    }
+    let row = cx.debug_bounds("tool-group-64").unwrap();
+    tap(cx, "tool-group-64");
+    draw(cx);
+    assert_eq!(cx.debug_bounds("tool-group-64"), Some(row));
+    let badge = cx.debug_bounds("tool-tokens-group-64").unwrap();
+    assert_eq!(badge.right(), row.right());
+    compare(cx);
+    for (scale, width) in [(1.3, 320.), (1.6, 430.)] {
+        let _fixture = crate::system::settings_fixture(scale, true, false);
+        view.update(cx, |app, cx| {
+            app.device = Some((width, 844.));
+            app.session.transcript[0].reasoning = "Reasoning before tools".into();
+            app.session.transcript[0].text = "Answer after tools".into();
+            cx.notify();
+        });
+        cx.simulate_resize(gpui::size(px(width), px(844.)));
+        draw(cx);
+        compare(cx);
+    }
+}
+
 fn compare_with_full_layout(view: &Entity<MobileApp>, cx: &mut VisualTestContext, count: usize) {
     let expected = view.read_with(cx, |app, _| {
         (
@@ -74,6 +326,140 @@ fn compare_with_full_layout(view: &Entity<MobileApp>, cx: &mut VisualTestContext
     draw(cx);
 }
 
+fn measure_then_read_from_top(
+    view: &Entity<MobileApp>,
+    cx: &mut VisualTestContext,
+    entry: impl Fn(usize) -> TranscriptEntry,
+) {
+    view.update(cx, |app, cx| {
+        app.session.phase = ConnectionPhase::Connected;
+        app.follow = true;
+        app.session.transcript = (8..64).map(entry).collect();
+        cx.notify();
+    });
+    draw(cx);
+    // The initial empty chat may still have a native scroll-to-bottom request.
+    // Simulate the reader moving to the start after history is actually laid out.
+    view.update(cx, |app, cx| {
+        app.follow = false;
+        app.transcript_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    });
+    draw(cx);
+    let first = cx.debug_bounds("entry-8").unwrap();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.transcript_scroll.offset().y, px(0.));
+        assert!(first.intersects(&app.transcript_scroll.bounds()));
+    });
+}
+
+#[gpui::test]
+fn unknown_prepend_does_not_rebuild_measured_long_history(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx);
+    measure_then_read_from_top(&view, cx, long_entry);
+    view.update(cx, |app, cx| {
+        app.session.transcript.splice(..0, (0..8).map(long_entry));
+        cx.notify();
+    });
+    draw(cx);
+    view.read_with(cx, |app, _| {
+        // Only eight new rows, the nearby suffix and changed badge widths.
+        assert!(
+            app.rendered_transcript_rows < 20,
+            "rebuilt {} rows",
+            app.rendered_transcript_rows
+        );
+    });
+    assert!(cx.debug_bounds("entry-0").is_some());
+    assert!(cx.debug_bounds("entry-63").is_none());
+    compare_with_full_layout(&view, cx, 64);
+    view.update(cx, |app, cx| {
+        let max = app.transcript_scroll.max_offset().y;
+        app.transcript_scroll.set_offset(point(px(0.), -max));
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("entry-63").is_some());
+    compare_with_full_layout(&view, cx, 64);
+}
+
+#[gpui::test]
+fn anchored_prepend_keeps_first_reader_frame_materialized(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx);
+    let prose = |index| TranscriptEntry {
+        role: Role::Assistant,
+        ..long_entry(index)
+    };
+    measure_then_read_from_top(&view, cx, prose);
+    let first = cx.debug_bounds("entry-8").unwrap();
+    view.update(cx, |app, cx| {
+        let old_height = app
+            .transcript_scroll
+            .bounds_for_item(0)
+            .unwrap()
+            .size
+            .height;
+        app.stream_motion.prepend(old_height);
+        app.session.transcript.splice(..0, (0..8).map(prose));
+        cx.notify();
+    });
+    draw(cx);
+    assert_eq!(cx.debug_bounds("entry-8"), Some(first));
+    view.read_with(cx, |app, _| {
+        assert!(!app.stream_motion.prepending());
+        assert!(app.transcript_scroll.offset().y < px(-1000.));
+        assert!(app.rendered_transcript_rows < 20);
+    });
+    compare_with_full_layout(&view, cx, 64);
+}
+
+#[gpui::test]
+fn cold_closed_tools_use_only_exact_single_line_geometry(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx);
+    for scale in [1., 1.3, 1.6] {
+        let _fixture = crate::system::settings_fixture(scale, true, false);
+        view.update(cx, |app, cx| {
+            app.follow = true;
+            app.session.phase = ConnectionPhase::Connected;
+            app.transcript_heights = Default::default();
+            app.session.transcript = (0..64)
+                .map(|i| {
+                    let mut row = tool_group(i % 3 + 1);
+                    row.id = i as u64;
+                    for call in &mut row.tool_calls {
+                        call.id = format!("{i}-{}", call.id);
+                    }
+                    row
+                })
+                .collect();
+            app.session.transcript[5].text = "Answer".into();
+            app.session.transcript[7].reasoning = "Before the tool".into();
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("entry-63").is_some());
+        view.read_with(cx, |app, _| {
+            let measured = app.transcript_heights.0.borrow();
+            assert!(measured.len() < 40);
+            for id in [5, 7] {
+                assert!(measured.contains_key(&(app.active_tab, id)));
+            }
+            let first = &app.session.transcript[0];
+            assert!(!measured.contains_key(&(app.active_tab, first.id)));
+            let key = super::key(
+                app.active_tab,
+                first,
+                0,
+                &app.expanded_notices,
+                app.content_width(),
+            );
+            let image = jcode_mobile_core::SessionImage::new("image/png", vec![0]);
+            assert_eq!(app.transcript_heights.get(key.with_images(&[image])), None);
+        });
+        compare_with_full_layout(&view, cx, 64);
+    }
+}
+
 #[gpui::test]
 fn cold_long_rows_preserve_exact_geometry_through_jumps_edits_and_resize(cx: &mut TestAppContext) {
     const COUNT: usize = 40;
@@ -87,8 +473,9 @@ fn cold_long_rows_preserve_exact_geometry_through_jumps_edits_and_resize(cx: &mu
             .push(jcode_mobile_core::ToolCall {
                 id: "cold-layout-tool".into(),
                 name: "read".into(),
+                preview: None,
                 input: r#"{"path":"fixture.rs"}"#.into(),
-                output: "An expanded output line.\n".repeat(40),
+                output: "A tool output line.\n".repeat(40),
                 status: jcode_mobile_core::ToolStatus::Running,
             });
         app.transcript_heights = Default::default();
@@ -121,14 +508,6 @@ fn cold_long_rows_preserve_exact_geometry_through_jumps_edits_and_resize(cx: &mu
         compare_with_full_layout(&view, cx, COUNT);
     }
     view.update(cx, |app, cx| {
-        app.expanded_tools.insert("cold-layout-tool".into());
-        cx.notify();
-    });
-    draw(cx);
-    view.update(cx, |_, cx| cx.notify());
-    draw(cx);
-    compare_with_full_layout(&view, cx, COUNT);
-    view.update(cx, |app, cx| {
         let call = &mut app.session.transcript[1].tool_calls[0];
         call.output = "Replacement output with different wrapping and height. ".repeat(200);
         call.status = jcode_mobile_core::ToolStatus::Succeeded;
@@ -139,7 +518,6 @@ fn cold_long_rows_preserve_exact_geometry_through_jumps_edits_and_resize(cx: &mu
     draw(cx);
     compare_with_full_layout(&view, cx, COUNT);
     view.update(cx, |app, cx| {
-        app.expanded_tools.remove("cold-layout-tool");
         // Same byte length, different line structure: byte counts cannot stand in for geometry.
         app.session.transcript[1].text = "\n".repeat(app.session.transcript[1].text.len());
         app.session.transcript[COUNT - 1]
@@ -210,7 +588,8 @@ impl Render for ObserverFixture {
             }
             let key = super::key(self.tab, entry, prompt, &self.expanded, self.width - 28.);
             let body = self.app.update(cx, |app, cx| {
-                app.render_entry(entry, prompt, &self.expanded, None, &[], &theme, cx)
+                let layout = super::Geometry { key, prompt: Some(prompt), height: None, skip: false };
+                app.render_entry(entry, &layout, &self.expanded, None, &app.session, &theme, cx)
             });
             let child_selector: &'static str =
                 Box::leak(format!("causal-child-{}", entry.id).into_boxed_str());
@@ -373,7 +752,7 @@ fn identical_prose_reuses_real_geometry_across_ids_and_tabs_but_not_changed_inpu
         assert_eq!(
             heights.get(key(entry, 10, 362.)),
             None,
-            "extra badge digit changes available text width"
+            "a wider number pill may rewrap the text"
         );
         assert_eq!(
             heights.get(key(entry, 1, 334.)),
@@ -423,6 +802,7 @@ fn identical_prose_reuses_real_geometry_across_ids_and_tabs_but_not_changed_inpu
         tools.tool_calls.push(jcode_mobile_core::ToolCall {
             id: "identity-tool".into(),
             name: "read".into(),
+            preview: None,
             input: "{}".into(),
             output: String::new(),
             status: jcode_mobile_core::ToolStatus::Running,
@@ -562,6 +942,7 @@ fn observer_matches_legacy_canvas_across_changes_widths_and_font_scales(cx: &mut
         entries[1].tool_calls.push(jcode_mobile_core::ToolCall {
             id: "causal-tool".into(),
             name: "read".into(),
+            preview: None,
             input: r#"{"path":"fixture.rs"}"#.into(),
             output: "Unicode tool output 界🦀 and wrapping.\n".repeat(30),
             status: jcode_mobile_core::ToolStatus::Running,
@@ -597,7 +978,6 @@ fn observer_matches_legacy_canvas_across_changes_widths_and_font_scales(cx: &mut
             });
             assert_observer_matches_canvas(&view, cx);
             view.update(cx, |fixture, cx| {
-                fixture.expanded.insert("causal-tool".into());
                 fixture.entries[3].text =
                     "**Replacement**\n\n- bullet 界\n\n```rust\nfn updated() {}\n```".repeat(9);
                 fixture.entries[4]

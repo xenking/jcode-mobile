@@ -1,5 +1,6 @@
-//! Crash capture: a panic hook writes a report (message, location, backtrace,
-//! build number, OS) to the app data dir, and the next launch uploads it to
+//! Crash capture: a panic hook writes a report (location, backtrace, build,
+//! OS, and outside iOS the panic message) to the app data dir. On iOS both
+//! capture and upload require an opted-in login. The next launch posts to
 //! `POST /v1/mobile/crash` and deletes it. The hook runs before unwinding, so
 //! it also works with `panic = "abort"` release profiles.
 
@@ -21,18 +22,53 @@ pub fn default_path() -> PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join(FILE_NAME)
 }
 
-/// CFBundleVersion from the app bundle's Info.plist next to the executable.
-pub fn bundle_version() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let text = std::fs::read_to_string(exe.parent()?.join("Info.plist")).ok()?;
-    plist_string(&text, "CFBundleVersion")
+/// Ask the installed bundle, not an XML parser: iOS also uses binary plists.
+#[cfg(target_os = "ios")]
+fn bundle_string(key: &str) -> Option<String> {
+    use core_foundation::{bundle::CFBundle, string::CFString};
+    CFBundle::main_bundle()
+        .info_dictionary()
+        .find(&CFString::new(key))?
+        .downcast::<CFString>()
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty())
 }
 
+#[cfg(not(target_os = "ios"))]
+fn bundle_string(key: &str) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let text = std::fs::read_to_string(exe.parent()?.join("Info.plist")).ok()?;
+    plist_string(&text, key)
+}
+
+#[cfg(any(not(target_os = "ios"), test))]
 fn plist_string(text: &str, key: &str) -> Option<String> {
-    let rest = &text[text.find(&format!("<key>{key}</key>"))?..];
-    let start = rest.find("<string>")? + "<string>".len();
-    let end = rest[start..].find("</string>")?;
-    Some(rest[start..start + end].trim().to_string())
+    let (_, rest) = text.split_once(&format!("<key>{key}</key>"))?;
+    let rest = rest.trim_start().strip_prefix("<string>")?;
+    let value = rest.split_once("</string>")?.0.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// The Apple build ID is the lookup key for archived symbols, not a counter.
+pub fn bundle_version() -> Option<String> {
+    bundle_string("CFBundleVersion")
+}
+
+/// Only distribution builds carry a TestFlight ordinal. Never infer it from
+/// timestamps, Git history, local installs, or the current time.
+pub fn testflight_ordinal() -> Option<u32> {
+    parse_ordinal(&bundle_string("JcodeTestFlightOrdinal")?)
+}
+
+fn parse_ordinal(value: &str) -> Option<u32> {
+    if value.len() > 9 || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+pub(crate) fn build_identifier() -> String {
+    bundle_version().unwrap_or_else(|| concat!("dev.", env!("JCODE_MOBILE_DEV_ID")).into())
 }
 
 pub fn os_description() -> String {
@@ -43,9 +79,10 @@ pub fn os_description() -> String {
 pub fn format_report(message: &str, location: Option<&str>, backtrace: &str, build: &str, os: &str) -> String {
     let thread = std::thread::current();
     let mut out = format!(
-        "panic: {message}\nlocation: {}\nthread: {}\nbuild: {build}\nos: {os}\ntime_unix: {}\n\nbacktrace:\n",
+        "panic: {message}\nlocation: {}\nthread: {}\nbuild: {build}\napp_version: {}\nos: {os}\ntime_unix: {}\n\nbacktrace:\n",
         location.unwrap_or("unknown"),
         thread.name().unwrap_or("<unnamed>"),
+        crate::APP_VERSION,
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
     );
     out.push_str(backtrace);
@@ -74,17 +111,35 @@ fn payload_message(info: &std::panic::PanicHookInfo<'_>) -> String {
 
 /// Installs the hook writing to `path`, then chains to the previous hook.
 pub fn install_hook(path: PathBuf) {
-    let build = bundle_version().unwrap_or_else(|| "dev".into());
+    let build = build_identifier();
     let os = os_description();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Do not capture or upload an unscoped panic on iOS. In particular a
+        // later opt-in must not send a report from a previous login or build.
+        let scoped;
+        let destination = if cfg!(target_os = "ios") {
+            let Some(file) = crate::diagnostics::ios_crash_path(&path) else {
+                previous(info);
+                return;
+            };
+            scoped = file;
+            &scoped
+        } else {
+            &path
+        };
         let loc = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
         // Raw addresses first: stripped release binaries symbolize to <unknown>,
         // so scripts/crash_fetch.py needs these plus the image base.
         let mut bt = raw_frames();
         bt.push_str(&std::backtrace::Backtrace::force_capture().to_string());
-        let report = format_report(&payload_message(info), loc.as_deref(), &bt, &build, &os);
-        let _ = write_report(&path, &report);
+        let message = if cfg!(target_os = "ios") {
+            "redacted".into()
+        } else {
+            payload_message(info)
+        };
+        let report = format_report(&message, loc.as_deref(), &bt, &build, &os);
+        let _ = write_report(destination, &report);
         previous(info);
     }));
 }
@@ -123,6 +178,8 @@ fn write_report(path: &Path, report: &str) -> std::io::Result<()> {
 pub fn upload_pending(path: &Path, account: Option<&Account>) -> Result<bool, String> {
     let Ok(report) = std::fs::read_to_string(path) else { return Ok(false) };
     let build = field(&report, "build: ").unwrap_or_default();
+    // An update may have been installed between the crash and this upload.
+    let version = field(&report, "app_version: ").unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
     let os = field(&report, "os: ").unwrap_or_default();
     let base = account.map(|a| a.api_base.as_str()).unwrap_or(DEFAULT_API_BASE).trim_end_matches('/');
     if base.is_empty() {
@@ -138,8 +195,14 @@ pub fn upload_pending(path: &Path, account: Option<&Account>) -> Result<bool, St
     if let Some(a) = account {
         req = req.header("Authorization", &format!("Bearer {}", a.api_key));
     }
+    // Disk reads and HTTP setup may have raced a withdrawal or account switch.
+    if cfg!(target_os = "ios")
+        && (account.is_none() || crate::diagnostics::ios_crash_path(&default_path()).as_deref() != Some(path))
+    {
+        return Ok(false);
+    }
     let status = req
-        .send_json(serde_json::json!({ "report": report, "build": build, "os": os, "app_version": env!("CARGO_PKG_VERSION") }))
+        .send_json(serde_json::json!({ "report": report, "build": build, "os": os, "app_version": version }))
         .map_err(|e| e.to_string())?
         .status()
         .as_u16();
@@ -161,7 +224,20 @@ mod tests {
     fn plist_parsing() {
         let p = "<dict>\n  <key>CFBundleShortVersionString</key><string>1.0</string>\n  <key>CFBundleVersion</key><string>1793919915</string>\n</dict>";
         assert_eq!(plist_string(p, "CFBundleVersion").as_deref(), Some("1793919915"));
+        assert_eq!(plist_string("<key>CFBundleVersion</key><string> </string>", "CFBundleVersion"), None);
         assert_eq!(plist_string(p, "Missing"), None);
+    }
+
+    #[test]
+    fn testflight_ordinal_is_separate_from_the_symbol_lookup_key() {
+        let xml = "<key>JcodeTestFlightOrdinal</key>\n<string>87</string>\n\
+                   <key>CFBundleVersion</key><string>1797770610</string>";
+        assert_eq!(plist_string(xml, "CFBundleVersion").as_deref(), Some("1797770610"));
+        assert_eq!(parse_ordinal(&plist_string(xml, "JcodeTestFlightOrdinal").unwrap()), Some(87));
+        assert_eq!(plist_string("<key>A</key><true/><key>B</key><string>20</string>", "A"), None);
+        for invalid in ["", "0", "007", "+7", "1.2", "1797770610", "-1", "4\n5"] {
+            assert_eq!(parse_ordinal(invalid), None);
+        }
     }
 
     #[test]
@@ -171,6 +247,7 @@ mod tests {
         assert!(r.len() <= MAX_REPORT_BYTES);
         assert!(r.starts_with("panic: boom\nlocation: src/a.rs:1:2\n"));
         assert_eq!(field(&r, "build: ").as_deref(), Some("42"));
+        assert_eq!(field(&r, "app_version: ").as_deref(), Some(crate::APP_VERSION));
         assert_eq!(field(&r, "os: ").as_deref(), Some("ios aarch64"));
     }
 

@@ -21,9 +21,63 @@ const MAX_BATCHES: usize = 32;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(10);
-static SINK: OnceLock<mpsc::SyncSender<Event>> = OnceLock::new();
+// Capture the local scope before creating the event. A producer or the upload
+// thread can be stalled across a logout, even for more than an entire batch.
+type Sample = (u64, Event);
+static SINK: OnceLock<mpsc::SyncSender<Sample>> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+// Zero until this process activates a login that separately opted into reports.
+// Neither restoring Keychain credentials nor allowing AI sharing is sufficient.
+static IOS_REPORTS: AtomicU64 = AtomicU64::new(0);
+static IOS_REPORTS_START_NS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn ios_crash_path(base: &Path) -> Option<PathBuf> {
+    scoped_path(base, IOS_REPORTS.load(Ordering::Acquire))
+}
+
+fn scoped_path(base: &Path, scope: u64) -> Option<PathBuf> {
+    (scope != 0).then(|| base.with_file_name(format!("crash-{scope:016x}.txt")))
+}
+
+/// Call on iOS login changes and when the optional Settings choice changes.
+pub fn select_ios_reports(scope: Option<u64>) {
+    if !cfg!(target_os = "ios") {
+        return;
+    }
+    let next = scope.unwrap_or_default();
+    // Only the UI thread selects a login. Publish the new key last so no
+    // observer can use the previous run's start time or sequence for it.
+    let old = IOS_REPORTS.load(Ordering::Acquire);
+    if old == next {
+        return;
+    }
+    IOS_REPORTS.store(0, Ordering::Release);
+    IOS_REPORTS_START_NS.store(
+        crate::timing::process_start().elapsed().as_nanos() as u64,
+        Ordering::Relaxed,
+    );
+    DROPPED.store(0, Ordering::Relaxed);
+    SEQUENCE.store(0, Ordering::Relaxed);
+    IOS_REPORTS.store(next, Ordering::Release);
+    if next != 0 && SINK.get().is_none() {
+        start();
+    }
+    std::thread::spawn(move || {
+        let base = crate::crash::default_path();
+        if let Some(old) = scoped_path(&base, old) {
+            let _ = std::fs::remove_file(old);
+        }
+        if let Some(path) = scoped_path(&base, next)
+            && let Some((account, current)) = reporting_target()
+            && current == next
+            && crate::crash::upload_pending(&path, Some(&account)).is_err()
+        {
+            log::warn!("jcode-mobile: crash upload failed");
+        }
+    });
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Event {
@@ -61,7 +115,7 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// Starts once, before UI initialization. Demo/test applications do not start it.
+/// Starts once, on opt-in on iOS or before UI initialization on other platforms.
 /// Explicit opt-out is available for local development and diagnostic isolation.
 pub fn start() {
     if std::env::var_os("JCODE_MOBILE_DEMO").is_some()
@@ -103,6 +157,10 @@ fn safe_name(name: &str) -> Option<String> {
         "control plane request",
         "wake direct ssh probe",
         "control plane poll delay",
+        "execution discovery",
+        "execution health",
+        "execution admission",
+        "execution grant",
         "ssh public key auth",
         "prewarm direct ssh",
         "master revalidated",
@@ -112,8 +170,10 @@ fn safe_name(name: &str) -> Option<String> {
         "channel opened",
         "api hello",
         "session connect",
+        "startup sessions",
         "session fork",
         "session attach",
+        "session runtime validation",
         "session ready",
         "session lost after",
         "session fatal",
@@ -128,6 +188,15 @@ fn safe_name(name: &str) -> Option<String> {
         "stream closed",
         "ui_history_apply",
         "ui_open_to_history",
+        "ui_local_open_to_history",
+        "ui_local_open_to_transcript_render",
+        "ui_computer_start_to_tab",
+        "ui_computer_start_to_submit",
+        "ui_computer_start_to_ack",
+        "ui_computer_start_to_ready",
+        "ui_computer_repo_to_history",
+        "ui_computer_home_to_history",
+        "ui_computer_fork_to_history",
         "ui slow frame build",
         "ui slow transcript layout",
         "ui open to transcript render",
@@ -185,7 +254,7 @@ fn safe_name(name: &str) -> Option<String> {
     let allowed = NAMES.contains(&name)
         || name.strip_prefix("mobile sync ").is_some_and(|label| {
             label.split_once(' ').is_some_and(|(operation, outcome)| {
-                ["lookup", "transcript", "list", "transfer", "message", "command", "commands"]
+                ["lookup", "transcript", "list", "transfer", "message", "command", "commands", "session_action", "live_tail"]
                     .contains(&operation)
                     && ["transport_error", "invalid_json", "http_error", "unauthorized", "forbidden",
                         "session_missing", "payload_too_large", "rate_limited", "server_error", "unavailable", "success",
@@ -201,15 +270,31 @@ fn safe_name(name: &str) -> Option<String> {
     allowed.then(|| name.replace(" + ", "_").replace(' ', "_"))
 }
 
+// A timing is often emitted at the end of an operation. Never backfill work
+// from before permission, or report time spent under the previous login.
+fn report_uptime(now: Duration, start: Duration, duration: Option<Duration>) -> Option<Duration> {
+    let elapsed = now.checked_sub(start)?;
+    (duration.unwrap_or_default() <= elapsed).then_some(elapsed)
+}
+
 /// Called by timing instrumentation. No filesystem, network, or blocking send.
 pub(crate) fn record(name: &str, duration: Option<Duration>) {
+    let scope = IOS_REPORTS.load(Ordering::Acquire);
+    if cfg!(target_os = "ios") && scope == 0 {
+        return;
+    }
     let Some(sink) = SINK.get() else { return };
+    let mut uptime = crate::timing::process_start().elapsed();
+    if cfg!(target_os = "ios") {
+        let start = Duration::from_nanos(IOS_REPORTS_START_NS.load(Ordering::Relaxed));
+        let Some(elapsed) = report_uptime(uptime, start, duration) else { return };
+        uptime = elapsed;
+    }
     let Some(name) = safe_name(name) else { return };
     let event = Event {
         seq: SEQUENCE.fetch_add(1, Ordering::Relaxed),
         time_unix_ms: now_ms(),
-        uptime_ms: (crate::timing::process_start().elapsed().as_millis() as u64)
-            .min(30 * 24 * 60 * 60 * 1000),
+        uptime_ms: (uptime.as_millis() as u64).min(30 * 24 * 60 * 60 * 1000),
         kind: if duration.is_some() {
             "timing"
         } else {
@@ -219,7 +304,7 @@ pub(crate) fn record(name: &str, duration: Option<Duration>) {
         name,
         duration_ms: duration.map(|d| d.as_secs_f64().mul_add(1000.0, 0.0).min(MAX_AGE_MS as f64)),
     };
-    if sink.try_send(event).is_err() {
+    if sink.try_send((scope, event)).is_err() {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -229,6 +314,22 @@ fn owner(account: &Account) -> u64 {
     account.api_base.hash(&mut h);
     account.api_key.hash(&mut h);
     h.finish()
+}
+
+fn reporting_target() -> Option<(Account, u64)> {
+    let active = IOS_REPORTS.load(Ordering::Acquire);
+    if cfg!(target_os = "ios") && active == 0 {
+        return None;
+    }
+    let account = AccountStore::default_location().load()?;
+    let key = if cfg!(target_os = "ios") {
+        crate::PrefsStore::default_location()
+            .report_scope(&account)
+            .filter(|id| *id == active)?
+    } else {
+        owner(&account)
+    };
+    Some((account, key))
 }
 
 impl Queue {
@@ -251,8 +352,7 @@ impl Queue {
         }
     }
 
-    fn bind(&mut self, account: Option<&Account>) {
-        let next = account.map(owner);
+    fn bind(&mut self, next: Option<u64>) {
         if self.owner != next {
             self.batches.clear();
             self.owner = next;
@@ -304,7 +404,7 @@ fn batch(run_id: &str, build: &str, mut events: Vec<Event>) -> Batch {
         batch_id: uuid::Uuid::new_v4().to_string(),
         run_id: run_id.into(),
         build: build.into(),
-        app_version: env!("CARGO_PKG_VERSION").into(),
+        app_version: crate::APP_VERSION.into(),
         os: platform_description(),
         events,
     }
@@ -379,12 +479,18 @@ fn describe_apple_platform(base: &str, version: Option<&str>, model: Option<&str
     out
 }
 
-fn run(path: PathBuf, rx: mpsc::Receiver<Event>) {
-    let run_id = uuid::Uuid::new_v4().to_string();
-    let build = crate::crash::bundle_version().unwrap_or_else(|| "dev".into());
+fn take_samples(pending: &mut Vec<Sample>, scope: u64) -> Vec<Event> {
+    pending
+        .drain(..)
+        .filter_map(|(id, event)| (id == scope).then_some(event))
+        .collect()
+}
+
+fn run(path: PathBuf, rx: mpsc::Receiver<Sample>) {
+    let mut run_id = uuid::Uuid::new_v4().to_string();
+    let build = crate::crash::build_identifier();
     let mut queue = Queue::load(&path);
-    let mut account = AccountStore::default_location().load();
-    queue.bind(account.as_ref());
+    queue.bind(reporting_target().map(|(_, key)| key));
     let mut pending = Vec::new();
     let mut next_upload = Instant::now() + FLUSH_INTERVAL;
     let mut retry = FLUSH_INTERVAL;
@@ -406,22 +512,28 @@ fn run(path: PathBuf, rx: mpsc::Receiver<Event>) {
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
             }
         }
-        let current = AccountStore::default_location().load();
-        if account.as_ref().map(owner) != current.as_ref().map(owner) {
-            queue.bind(current.as_ref());
-            pending.clear();
-            account = current;
+        let target = reporting_target();
+        let key = target.as_ref().map(|(_, key)| *key);
+        if queue.owner != key {
+            queue.bind(key);
+            if !cfg!(target_os = "ios") {
+                // Other platforms do not stamp login scopes on samples.
+                pending.clear();
+            }
+            run_id = uuid::Uuid::new_v4().to_string();
+            attempted = None;
+            next_upload = Instant::now() + FLUSH_INTERVAL;
+            retry = FLUSH_INTERVAL;
             dirty = true;
         }
         if !pending.is_empty() {
-            if account.is_some() {
-                queue.push_events(
-                    &run_id,
-                    &build,
-                    std::mem::take(&mut pending),
-                    attempted.as_deref(),
-                );
-                dirty = true;
+            if let Some(key) = key {
+                let scope = if cfg!(target_os = "ios") { key } else { 0 };
+                let events = take_samples(&mut pending, scope);
+                if !events.is_empty() {
+                    queue.push_events(&run_id, &build, events, attempted.as_deref());
+                    dirty = true;
+                }
             } else {
                 pending.clear();
             }
@@ -440,9 +552,12 @@ fn run(path: PathBuf, rx: mpsc::Receiver<Event>) {
             continue;
         }
         next_upload = Instant::now() + FLUSH_INTERVAL;
-        let Some(account) = account.as_ref() else {
+        let Some((account, key)) = target.as_ref() else {
             continue;
         };
+        if cfg!(target_os = "ios") && IOS_REPORTS.load(Ordering::Acquire) != *key {
+            continue;
+        }
         let Some(front) = queue.batches.front() else {
             continue;
         };
@@ -500,8 +615,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostic_version_identifies_source_separately_from_build() {
+        let b = batch("run", "1793919915", vec![event(now_ms())]);
+        assert_eq!(b.build, "1793919915");
+        assert_eq!(b.app_version, crate::APP_VERSION);
+        let tag = b.app_version.strip_prefix(concat!(env!("CARGO_PKG_VERSION"), "-dev.")).unwrap();
+        let date = tag.split('+').next().unwrap();
+        assert!(chrono::NaiveDateTime::parse_from_str(date, "%Y%m%d-%H%M").is_ok());
+        assert!(b.app_version.len() <= 64);
+        assert!(b.app_version.bytes().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c)));
+    }
+
+    #[test]
     fn mobile_sync_labels_are_fixed_and_survive_durable_serialization() {
-        for operation in ["lookup", "transcript", "list", "transfer", "message", "command", "commands"] {
+        for operation in ["lookup", "transcript", "list", "transfer", "message", "command", "commands", "session_action", "live_tail"] {
             for outcome in ["transport_error", "invalid_json", "http_error", "unauthorized", "forbidden",
                         "session_missing", "payload_too_large", "rate_limited", "server_error", "unavailable", "success", "success_empty", "success_nonempty", "invalid_response"] {
                 let label = format!("mobile sync {operation} {outcome}");
@@ -551,6 +678,21 @@ mod tests {
             ("wake direct ssh probe", "wake_direct_ssh_probe"),
             ("control plane poll delay", "control_plane_poll_delay"),
             ("ssh public key auth", "ssh_public_key_auth"),
+            ("execution discovery", "execution_discovery"),
+            ("execution health", "execution_health"),
+            ("execution admission", "execution_admission"),
+            ("execution grant", "execution_grant"),
+            ("startup sessions", "startup_sessions"),
+            ("session runtime validation", "session_runtime_validation"),
+            ("ui_local_open_to_history", "ui_local_open_to_history"),
+            ("ui_local_open_to_transcript_render", "ui_local_open_to_transcript_render"),
+            ("ui_computer_start_to_tab", "ui_computer_start_to_tab"),
+            ("ui_computer_start_to_submit", "ui_computer_start_to_submit"),
+            ("ui_computer_start_to_ack", "ui_computer_start_to_ack"),
+            ("ui_computer_start_to_ready", "ui_computer_start_to_ready"),
+            ("ui_computer_repo_to_history", "ui_computer_repo_to_history"),
+            ("ui_computer_home_to_history", "ui_computer_home_to_history"),
+            ("ui_computer_fork_to_history", "ui_computer_fork_to_history"),
         ] {
             assert_eq!(safe_name(label).as_deref(), Some(normalized));
             assert!(safe_name(&format!("{label} secret-host-or-error")).is_none());
@@ -680,6 +822,40 @@ mod tests {
     }
 
     #[test]
+    fn elapsed_timings_require_continuous_permission() {
+        let now = Duration::from_secs(10);
+        let start = Duration::from_secs(8);
+        assert_eq!(report_uptime(now, start, Some(Duration::from_secs(3))), None);
+        assert_eq!(report_uptime(start, now, None), None);
+        assert_eq!(report_uptime(now, start, Some(Duration::from_secs(1))), Some(now - start));
+        assert_eq!(report_uptime(now, start, None), Some(now - start));
+    }
+
+    #[test]
+    fn revoked_diagnostics_never_cross_opt_ins_or_replay_legacy_crashes() {
+        let base = Path::new("app/crash-report.txt");
+        let (old, new) = (351123456, 411123456);
+        assert_eq!(scoped_path(base, 0), None);
+        assert_ne!(scoped_path(base, old), scoped_path(base, new));
+        assert_ne!(scoped_path(base, new).unwrap(), base);
+
+        // Multiple batches left on the channel during HTTP, then a new event
+        // and a delayed send by a producer that saw the previous scope.
+        let mut backlog = vec![(old, event(1)); 2 * EVENTS_PER_BATCH + 1];
+        backlog.extend([(0, event(2)), (new, event(3)), (old, event(4))]);
+        let mut received = vec![];
+        for chunk in backlog.chunks(EVENTS_PER_BATCH) {
+            let mut pending = chunk.to_vec();
+            received.extend(take_samples(&mut pending, new));
+            assert!(pending.is_empty());
+        }
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].time_unix_ms, 3);
+        let wire = serde_json::to_string(&received).unwrap();
+        assert!(!wire.contains(&new.to_string()));
+    }
+
+    #[test]
     fn immutable_attempted_batches_and_account_isolation() {
         let a = Account {
             given_name: None,
@@ -693,7 +869,7 @@ mod tests {
             ..a.clone()
         };
         let mut queue = Queue::default();
-        queue.bind(Some(&a));
+        queue.bind(Some(owner(&a)));
         queue.push_events("run", "dev", vec![event(now_ms())], None);
         queue.push_events("run", "dev", vec![event(now_ms())], None);
         assert_eq!(queue.batches.len(), 1);
@@ -702,9 +878,9 @@ mod tests {
         queue.push_events("run", "dev", vec![event(now_ms())], Some(&attempted));
         assert_eq!(queue.batches.len(), 2);
         assert_eq!(queue.batches[0].events.len(), 2);
-        queue.bind(Some(&a));
+        queue.bind(Some(owner(&a)));
         assert_eq!(queue.batches.len(), 2);
-        queue.bind(Some(&b));
+        queue.bind(Some(owner(&b)));
         assert!(queue.batches.is_empty());
         queue.push_events("run", "dev", vec![event(now_ms())], None);
         queue.bind(None);

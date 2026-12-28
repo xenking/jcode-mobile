@@ -1,5 +1,5 @@
 //! Glue between `ios_ext` and the app: deep links open sessions, and the
-//! Live Activity mirrors whichever session is busy.
+//! Live Activity mirrors the account's busy sessions.
 
 use futures::StreamExt;
 use gpui::Context;
@@ -13,6 +13,47 @@ mod tests {
     use jcode_mobile_core::ConnectionPhase;
     use crate::app::{init, lifecycle_coverage::fixture_app};
     use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn activity_follows_live_computer_not_focus_or_transcript_state(cx: &mut TestAppContext) {
+        cx.update(init);
+        let (view, cx) = cx.add_window_view(fixture_app);
+        view.update(cx, |app, cx| {
+            let inventory = |column, live| serde_json::from_value(serde_json::json!([{
+                "session_id":"build", "source":"local", "host":"Laptop", "live":live,
+                "layout":{"output":1,"workspace":2,"column":column,"row":2,
+                          "active":true,"focused":false,"focused_at_ms":1}
+            }])).unwrap();
+            app.synced.replace_sessions(inventory(3, true));
+            assert!(app.route_known_local_chat("build", None, cx));
+            app.agents_status = Some(serde_json::from_value(serde_json::json!({
+                "running":0,"waiting":1,"errored":0,
+                "items":[{"id":"build","title":"Build","origin":"Laptop","state":"waiting"}]
+            })).unwrap());
+            let now = (app.synced.last_live("build").unwrap() / 1000) as i64;
+            let before = app.activity_snapshot(now);
+            let item = &before.items[0];
+            assert_eq!(item.state, jcode_mobile_core::agents::AgentState::Waiting);
+            assert_eq!(serde_json::to_value(item.position).unwrap(),
+                serde_json::json!({"output":1,"workspace":2,"column":3,"row":2}));
+            assert!(app.activity_snapshot(now + 46).items[0].position.is_none());
+            app.synced.replace_sessions(inventory(1, true));
+            let now = (app.synced.last_live("build").unwrap() / 1000) as i64;
+            let moved = app.activity_snapshot(now);
+            assert!(!before.same_content(&moved));
+            assert_eq!(moved.items[0].position.unwrap().column.get(), 1);
+            app.agents_status.as_mut().unwrap().items[0].origin = Some("Cloud".into());
+            assert!(app.activity_snapshot(now).items[0].position.is_none());
+            app.agents_status = Some(moved);
+            app.synced.replace_sessions(inventory(1, false));
+            assert!(app.activity_snapshot(now).items[0].position.is_none());
+            app.synced.replace_sessions(vec![]);
+            assert!(app.activity_snapshot(now).items[0].position.is_some());
+            for at in [now - 1, now + 46] {
+                assert!(app.activity_snapshot(at).items[0].position.is_none());
+            }
+        });
+    }
 
     #[test]
     fn offline_parser_fixtures_do_not_install_global_url_channels() {
@@ -99,6 +140,14 @@ mod tests {
             // Legacy user-invoked new/ask links retain their existing contract.
             app.on_deep_link(ios_ext::parse("jcode://new?text=explicit+request").unwrap(), cx);
             assert_eq!(app.auto_send.as_deref(), Some("explicit request"));
+            app.on_push(crate::notify::PushEvent::NetworkUnavailable(true), cx);
+            app.on_deep_link(ios_ext::parse("jcode://ask?text=review+first").unwrap(), cx);
+            app.on_push(crate::notify::PushEvent::NetworkUnavailable(false), cx);
+            app.session.phase = ConnectionPhase::Connected;
+            app.session.session_id = Some("later".into());
+            app.flush_pending_send(cx);
+            assert!(app.session.transcript.is_empty() && app.auto_send.is_none());
+            assert_eq!(app.composer.read(cx).text(), "review first");
         });
     }
 
@@ -177,7 +226,7 @@ impl MobileApp {
             DeepLink::OpenSession { session_id } => self.open_external_session(session_id, None, cx),
             DeepLink::NewDraft { text } => {
                 if self.account.is_none() { return; }
-                self.new_tab(cx);
+                self.new_cloud_tab(super::Workspace::Discover, cx);
                 // A share must never become a request merely by connecting.
                 // Keep the original/parked tab's draft untouched.
                 self.auto_send = None;
@@ -188,10 +237,14 @@ impl MobileApp {
                 if self.account.is_none() {
                     return;
                 }
-                self.new_tab(cx);
-                // A plain new-session link must not inherit a previous prompt.
-                // pump sends it once the new session connects.
-                self.auto_send = prompt;
+                self.new_cloud_tab(super::Workspace::Discover, cx);
+                // A prompt opened without a phone path is a draft, not a
+                // request to send in the background when the path returns.
+                if self.phone_offline() {
+                    self.composer.update(cx, |input, cx| input.set_text(prompt.unwrap_or_default(), cx));
+                } else {
+                    self.queue_external_prompt(prompt);
+                }
             }
         }
     }
@@ -213,15 +266,39 @@ impl MobileApp {
         // This runs for both active and parked connection batches. Account-wide
         // discovery rows are never evidence that this process owns a busy turn.
         self.sync_turn_keepalive();
-        let local: Vec<_> = std::iter::once(&self.session)
-            .chain(self.parked.iter().filter(|p| !p.lazy_startup).map(|p| &p.session))
-            .filter_map(ios_ext::local_agent)
-            .collect();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or_default();
-        let merged = jcode_mobile_core::agents::merge(self.agents_status.as_ref(), &local, now);
-        ios_ext::sync_live(&merged);
+        ios_ext::sync_live(&self.activity_snapshot(now));
+    }
+
+    fn activity_snapshot(&self, now: i64) -> jcode_mobile_core::agents::AgentsState {
+        // A mirrored computer transcript isn't a local socket. In particular,
+        // it can look idle while its agent is waiting for the user's answer.
+        let local: Vec<_> = std::iter::once((self.active_tab, &self.session))
+            .chain(self.parked.iter().filter(|p| !p.lazy_startup).map(|p| (p.id, &p.session)))
+            .filter(|(tab, _)| self.computer_session(*tab).is_none())
+            .filter_map(|(_, s)| ios_ext::local_agent(s))
+            .collect();
+        let mut merged = jcode_mobile_core::agents::merge(self.agents_status.as_ref(), &local, now);
+        let fresh = |timestamp: i64| (0..=45).contains(&now.saturating_sub(timestamp));
+        // Use the same live-only mapping as the tab strip. Never place a
+        // Cloud continuation at its old computer's coordinates. Preserve the
+        // Worker's position if the paged inventory hasn't reached that ID.
+        for item in &mut merged.items {
+            if item.origin.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("Cloud"))
+                || local.iter().any(|a| a.id == item.id)
+            {
+                item.position = None;
+            } else if let Some(session) = self.synced.sessions.iter().find(|s| s.session_id == item.id) {
+                item.position = session.live_layout()
+                    .filter(|_| self.synced.last_live(&item.id).is_some_and(|ms| fresh((ms / 1000) as i64)))
+                    .map(Into::into);
+            } else if !self.agents_status.as_ref().is_some_and(|s| fresh(s.updated_at)) {
+                item.position = None;
+            }
+        }
+        merged
     }
 }

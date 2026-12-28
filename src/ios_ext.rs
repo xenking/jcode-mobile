@@ -46,6 +46,31 @@ pub fn install() -> UnboundedReceiver<DeepLink> {
     rx
 }
 
+/// Preview text is data, not a deep link. Never parse it or enqueue it for a
+/// later launch. NewDraft preserves the current composer and cannot auto-send.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn queue_preview_draft(text: &str) -> bool {
+    let Some(link) = preview_draft(text) else { return false };
+    TX.lock().ok().is_some_and(|tx| {
+        tx.as_ref().is_some_and(|tx| tx.unbounded_send(link).is_ok())
+    })
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(crate) fn preview_draft(text: &str) -> Option<DeepLink> {
+    if text.len() > 4096 || text.trim().is_empty() {
+        return None;
+    }
+    let text = text.replace("\r\n", "\n");
+    if text.chars().any(|c| {
+        (c.is_control() && c != '\n' && c != '\t') || matches!(c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return None;
+    }
+    Some(DeepLink::NewDraft { text })
+}
+
 /// Platform URL callback (registered on the Application before `run`).
 pub fn handle_urls(urls: Vec<String>) {
     for url in urls {
@@ -222,8 +247,34 @@ pub(crate) fn live_retry_at() -> Option<Instant> {
 }
 
 #[cfg(target_os = "ios")]
+pub(crate) use imp::monitor_network;
+
+use jcode_mobile_core::wearables::{Device, Write};
+
+/// What the Bluetooth layer in `Wearables.swift` reports.
+pub(crate) enum WearableEvent {
+    /// A `CBManagerState`.
+    Bluetooth(i32),
+    /// Ready to use, with the largest single write.
+    Linked(Device, usize),
+    Lost(Device),
+    Packet(Device, Vec<u8>),
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) use imp::{start_wearables, stop_wearables, write_wearables};
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn start_wearables() -> Option<UnboundedReceiver<WearableEvent>> { None }
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn stop_wearables() {}
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn write_wearables(_: impl IntoIterator<Item = Write>) {}
+
+#[cfg(target_os = "ios")]
 mod imp {
-    use super::{AgentsState, LiveTokenKind, emit_token};
+    use super::{AgentsState, Device, LiveTokenKind, WearableEvent, Write, emit_token};
+    use jcode_mobile_core::wearables::Port;
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::sync::OnceLock;
 
@@ -231,12 +282,19 @@ mod imp {
     type End = unsafe extern "C" fn();
     type TokenCb = extern "C" fn(i32, *const c_char);
     type SetCb = unsafe extern "C" fn(Option<TokenCb>);
+    type NetworkCb = extern "C" fn(i32);
+    type SetNetworkCb = unsafe extern "C" fn(Option<NetworkCb>);
+    type WearablesCb = extern "C" fn(i32, i32, i32, *const u8, i32);
+    type SetWearablesCb = unsafe extern "C" fn(Option<WearablesCb>);
+    type WriteWearables = unsafe extern "C" fn(i32, i32, *const u8, i32);
 
     struct Bridge {
         sync: Sync,
         end: End,
         set_cb: Option<SetCb>,
+        set_network_cb: Option<SetNetworkCb>,
         donate: Option<End>,
+        wearables: Option<(SetWearablesCb, WriteWearables)>,
     }
 
     unsafe extern "C" {
@@ -267,7 +325,13 @@ mod imp {
                 sync: std::mem::transmute::<*mut c_void, Sync>(s),
                 end: std::mem::transmute::<*mut c_void, End>(e),
                 set_cb: opt(c"jcode_live_set_token_callback").map(|p| std::mem::transmute::<*mut c_void, SetCb>(p)),
+                set_network_cb: opt(c"jcode_set_network_path_callback")
+                    .map(|p| std::mem::transmute::<*mut c_void, SetNetworkCb>(p)),
                 donate: opt(c"jcode_donate_shortcuts").map(|p| std::mem::transmute::<*mut c_void, End>(p)),
+                wearables: opt(c"jcode_wearables_set_callback").zip(opt(c"jcode_wearables_write")).map(|(set, write)| (
+                    std::mem::transmute::<*mut c_void, SetWearablesCb>(set),
+                    std::mem::transmute::<*mut c_void, WriteWearables>(write),
+                )),
             })
         })
         .as_ref()
@@ -288,6 +352,63 @@ mod imp {
         }
     }
 
+    /// Called by the main-thread lifecycle handlers. Older bridges simply
+    /// leave the app's own connection timers in charge.
+    pub(crate) fn monitor_network(active: bool) {
+        extern "C" fn on_path(unavailable: i32) {
+            crate::notify::network_unavailable(unavailable == 1);
+        }
+        if let Some(set) = bridge().and_then(|b| b.set_network_cb) {
+            unsafe { set(active.then_some(on_path as NetworkCb)) };
+        }
+    }
+
+    static WEARABLES: std::sync::Mutex<Option<super::UnboundedSender<WearableEvent>>> = std::sync::Mutex::new(None);
+
+    /// Bluetooth calls this on the main thread.
+    extern "C" fn on_wearable(kind: i32, device: i32, value: i32, bytes: *const u8, count: i32) {
+        let device = match device {
+            0 => Device::Ring,
+            1 => Device::Left,
+            _ => Device::Right,
+        };
+        let event = match kind {
+            0 => WearableEvent::Bluetooth(value),
+            1 => WearableEvent::Linked(device, value.max(0) as usize),
+            2 => WearableEvent::Lost(device),
+            _ if bytes.is_null() || count <= 0 => return,
+            _ => WearableEvent::Packet(device, unsafe { std::slice::from_raw_parts(bytes, count as usize) }.to_vec()),
+        };
+        if let Some(tx) = &*WEARABLES.lock().unwrap() {
+            let _ = tx.unbounded_send(event);
+        }
+    }
+
+    /// Call on the main thread. `None` when the bridge is missing or too old.
+    pub(crate) fn start_wearables() -> Option<super::UnboundedReceiver<WearableEvent>> {
+        let (set, _) = bridge()?.wearables?;
+        let (tx, rx) = super::unbounded();
+        *WEARABLES.lock().unwrap() = Some(tx);
+        unsafe { set(Some(on_wearable)) };
+        Some(rx)
+    }
+
+    pub(crate) fn stop_wearables() {
+        if let Some((set, _)) = bridge().and_then(|b| b.wearables) {
+            unsafe { set(None) };
+        }
+        *WEARABLES.lock().unwrap() = None;
+    }
+
+    pub(crate) fn write_wearables(writes: impl IntoIterator<Item = Write>) {
+        let Some((_, write)) = bridge().and_then(|b| b.wearables) else { return };
+        for w in writes {
+            let device = match w.device { Device::Ring => 0, Device::Left => 1, Device::Right => 2 };
+            let port = match w.port { Port::RingGlasses => 0, Port::RingCommand => 1, Port::Temple => 2 };
+            unsafe { write(device, port, w.bytes.as_ptr(), w.bytes.len() as i32) };
+        }
+    }
+
     pub(super) fn donate_shortcuts() {
         if let Some(d) = bridge().and_then(|b| b.donate) {
             unsafe { d() };
@@ -296,12 +417,15 @@ mod imp {
 
     pub(super) fn apply(state: &AgentsState) -> bool {
         let Some(b) = bridge() else { return false };
-        if state.is_empty() {
+        // unregister_push supplies an untimestamped default to clear the
+        // account immediately. Normal completion has a final idle snapshot.
+        if state.is_empty() && state.updated_at == 0 {
             unsafe { (b.end)() };
             return true;
         }
         let json = CString::new(serde_json::to_string(state).unwrap_or_default()).unwrap_or_default();
         let ok = unsafe { (b.sync)(json.as_ptr()) };
+        if state.is_empty() { return true; } // Zero means no activity remains.
         log::debug!("live activity: sync {}", if ok == 1 { "showing" } else { "unavailable" });
         ok == 1
     }

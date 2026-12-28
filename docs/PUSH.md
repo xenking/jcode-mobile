@@ -1,7 +1,11 @@
 # Push notifications contract (jcode mobile)
 
 Shared by: jcode-mobile (iOS app), jcode server (`~/jcode`), and the
-subscription API Worker (`~/solosystems-managed-cloud/workers/api`).
+subscription API Worker (`~/solosystems-backend/workers/api`).
+
+**Deployment status:** the new alert subtitles and Live Activity positions
+describe local Worker changes (`4e6b998`, `3535aeb`), not a production rollout.
+The app also accepts payloads without positions.
 
 ## Flow
 
@@ -50,122 +54,141 @@ Machine-scoped keys (cloud machines) are rejected.
 ### POST /v1/push/send
 ```json
 {
-  "kind": "turn_done" | "turn_error" | "needs_input" | "wake",
+  "kind": "turn_done",
   "session_id": "session_...",
-  "session_title": "XPS 14 · jcode-mobile · ✅ 4m 12s",
-  "session_name": "Fix login bug",
-  "body": "Short preview text",
+  "session_title": "Fix login · 4m 12s",
+  "session_name": "3/4 Can you fix the login bug?",
+  "body": "Fixed token refresh. All 12 tests pass.",
   "turn_id": 42,
-  "origin": "XPS 14",
+  "origin": "Cloud",
   "repo": "jcode-mobile",
   "duration_secs": 252
 }
 ```
-`session_title` is the headline shown on the first line. `session_name` is
-optional: when present it is shown on the second line in place of the fixed
-status word, and older servers that omit it keep the status word. `origin`,
-`repo` and `duration_secs` are optional structured copies of the labels
-described below, which the Worker ignores.
+`session_title` and `body` supply the alert title and body. `session_name`
+is the daemon's optional subtitle input, not a second title. The Worker
+chooses the [displayed subtitle](#position-and-alert-subtitles). `origin`,
+`repo` and `duration_secs` are optional. Send a session ID, not coordinates.
 
 Reply `200 {"sent":N,"devices":M}`. `devices:0` lets the server back off
 (cache "no devices" for 10 minutes). Allowed for host keys too (add to the
-machine-credential allowlist). Rate limit: 60 sends / account / minute.
+machine-credential allowlist). See **Alert bursts** below for quiet delivery
+and the per-account limit.
 
-## Where, which repo, how long
+## Turn previews
 
-Each line has one job. The jcode server composes the headline and sends the
-session name separately:
+The daemon running the turn composes the following inputs. Updating the phone
+alone changes neither those inputs nor the Worker's remote alert formatting.
 
-- **Headline (title)**: origin, repo, status marker, run time, and session todo
-  progress when a turn finishes. The progress indicator stays compact for a
-  lock screen.
-  - **Origin** is `Cloud` on a managed Jcode Cloud machine, otherwise the
-    machine's name. The name is the hardware model without its SKU code
-    (`XPS 14 DA14260` reads `XPS 14`), falling back to the hostname, then
-    `Local`.
-  - **Repo** is the name of the git repository containing the session's
-    working directory, or the directory's own name outside a repository. The
-    home directory and `/` are left unlabeled.
-  - **Status** is `✅` plus the run time for a finished turn, `❌ Failed`,
-    `❓ Needs input` or `⏰ Update`, each followed by the run time when the
-    push ends a turn. A finished push with no run time reads `✅ Done`. Wakes
-    have no turn and carry no run time.
-  - **Todos** appear on finished-turn pushes, including finished responses
-    reclassified as needing input. Plans with up to eight non-cancelled items
-    show one bubble per item (`●` completed, `◐` active, `○` pending). Larger
-    plans use an eight-segment progress bar (`▰` complete, `▱` remaining). Both
-    include a completed/total count so large sessions remain distinguishable.
-    Empty or entirely cancelled plans add nothing. The indicator uses the
-    session's saved todo state, not just the current turn's changes. Error and
-    wake pushes remain unchanged.
-- **Second line (subtitle)**: the session name, on a line of its own.
-- **Body**: only the result, the failure or the question.
+- **Title**: the mobile session title, followed by ` · ` and the turn duration
+  when known. The daemon prefers a custom title, saved label, plan title,
+  generated title, then the session display name. It removes title emoji and
+  reserves space for elapsed time when shortening a long title.
+- **Subtitle input** (`session_name`): completed/total non-cancelled todos,
+  then the latest human prompt delivered in this turn. Omit the count for
+  an empty or fully cancelled plan. A delivered follow-up can replace the
+  initial prompt. Queued messages, tool results, reminders and automatic
+  continuations cannot. Without prompt text, use the count alone or omit
+  the field if empty.
+- **Body**: a preview of the final reply, the question needing input, or the
+  error. A wake uses the session title and wake message, without an old
+  duration, prompt or plan.
 
-```text
-XPS 14 · jcode-mobile · ●●●○ 3/4 · ✅ 4m 12s
-Label push notifications
-Notifications now say where the session ran.
-
-Cloud · api · ❓ Needs input · 38s
-Fix login bug
-Should I deploy it now?
-```
-
-Labels are capped at 24 characters each, the headline and session name at 120
-and the body at 180.
+Title and subtitle inputs have separate 120-character budgets. The body is
+capped at 180 characters. The daemon excludes `session_name` from its push
+attempt log. Local or older alerts can still show prompt text on the Lock Screen.
 
 A provider failover prompt is reworded for the body (`Anthropic (a) is
 unavailable. Open the session to continue on Anthropic (b).`). An error
 identical to the last one pushed for the same session is not pushed again for
 10 minutes, unless another notification for that session arrives in between.
-The skip is recorded in `~/.jcode/logs/mobile-push.jsonl`.
 
-Local fallback previews posted by the app itself are not labeled this way:
-the app only connects to cloud sessions and does not time turns.
+The daemon's `~/.jcode/logs/mobile-push.jsonl` records attempts and skips,
+not what appeared on a phone. A final question can yield `payload.kind`
+of `needs_input` even when `requested_kind` is `turn_done`.
+`delivered` means APNs accepted at least one send (`sent > 0`),
+not that a banner was shown or read. Other outcomes include `skipped` (see
+`detail`), `no_devices`, `undelivered` (no confirmed sends), `rejected`
+(HTTP rejection) and `error` (transport or response failure). Keep this log
+private: even without the subtitle it can contain IDs, titles, bodies and
+source excerpts. The previews below use synthetic data, not this log.
+
+## Position and alert subtitles
+
+The local Worker looks up the session in the same account's live computer
+inventory, using its presence and companion expiry rules. It never trusts a
+sender-supplied position. A `position` contains only four one-based integers
+(`output`, `workspace`, `column`, `row`, each 1–65535), not window IDs or
+focus flags. Missing, invalid, expired and Cloud locations are omitted.
+Coordinates describe a snapshot, never a tap or reply destination.
+
+- **Located:** any kind, including a remote wake, gets status and location.
+  In the error example, the third square marks column 3. `W2 D1` means
+  workspace 2 on display 1, and `C3 R2` gives the column and row.
+- **Unlocated:** a titled, timed turn gets status, task progress if present
+  and origin if known, rather than the prompt. Legacy or untitled alerts
+  retain the supplied subtitle or kind label. An unlocated wake shows `Update`.
+
+```text
+Fix login · 4m 12s
+Finished · 3/4 tasks · Cloud
+Fixed token refresh. All 12 tests pass.
+
+iOS build · 51s
+Failed · W2 D1 · □□■□ C3 R2
+Signing failed. The distribution certificate has expired.
+```
 
 ## Opening a notification
 
-Notification session IDs are account-wide, not cloud-host-local. For an
-unopened target, the app first resolves the exact ID through the authenticated
-mobile-sync session endpoint. A local target opens its computer-session view,
-using live computer chat when available or the read-only synced transcript,
-without starting SSH or silently transferring it. A cloud target opens its
-cloud tab. Existing open tabs are focused directly. Lookup failures stay in a
-bounded error state with a tap-to-retry action, not an indefinite cloud opener.
-An explicit cloud resume failure must never create a blank replacement session.
+The signed-in app routes by account-wide `session_id`, not the alert kind,
+title or currently selected tab. It reuses known computer sessions and open
+tabs, then resolves unknown IDs through authenticated mobile sync. A failed
+lookup offers tap-to-retry rather than guessing a Cloud host. A failed Cloud
+resume must not create a blank replacement session.
 
-Read-only synced conversations load all transcript pages. Inline replies for a
-read-only laptop transcript remain a draft for an explicit cloud continuation.
-For live computer chat they remain a composer draft until Send is pressed.
-Neither path sends a reply to an unrelated cloud session.
+**Reply**, **Answer** and **Continue** all follow the same destination rules:
+
+- **Cloud:** send to the target session, queue a soft interrupt if it's busy,
+  or defer until it's connected. This does not replace the composer's draft.
+- **Laptop:** the reply fills an empty composer in the computer chat or synced
+  history. If there's already draft text, the app keeps it and discards the
+  incoming reply. The notification never starts SSH, sends a command or
+  transfers the session. Pressing **Send** in the app messages a live computer
+  or, when the composer says **Sends to Cloud**, requests a Cloud continuation.
 
 Release acceptance still requires a real iPhone notification tap for a laptop
-session and a cloud session, both with the app suspended and force-quit. Also
+session and a Cloud session, both with the app suspended and force-quit. Also
 check sync disabled/missing, lookup failure and retry, repeated taps, and an
-inline reply while another cloud tab has an unsent draft. Automated HTTP and
+inline reply while another Cloud tab has an unsent draft. Automated HTTP and
 app-routing tests do not establish APNs delivery or release-device behavior.
 
 ## APNs payload built by the Worker
 
+Example for the laptop error above:
+
 ```json
 {
   "aps": {
-    "alert": {"title": "<session_title or 'jcode'>", "subtitle": "<session_name or kind label>", "body": "<body, max 180 chars>"},
-    "sound": "default",
-    "badge": <account unread count, incremented per send>,
-    "thread-id": "<session_id>",
-    "category": "JCODE_TURN" | "JCODE_INPUT",
-    "interruption-level": "active" | "time-sensitive",
-    "relevance-score": 0.0..1.0,
-    "target-content-id": "<session_id>"
+    "alert": {
+      "title": "iOS build · 51s",
+      "subtitle": "Failed · W2 D1 · □□■□ C3 R2",
+      "body": "Signing failed. The distribution certificate has expired."
+    },
+    "sound": "default", "badge": 2,
+    "thread-id": "session_preview_build", "target-content-id": "session_preview_build",
+    "category": "JCODE_TURN", "interruption-level": "active", "relevance-score": 0.8
   },
-  "session_id": "...", "kind": "...", "turn_id": 42
+  "session_id": "session_preview_build", "kind": "turn_error", "turn_id": 43,
+  "origin": "Laptop", "duration_secs": 51,
+  "position": {"output": 1, "workspace": 2, "column": 3, "row": 2}
 }
 ```
 
-Kind mapping:
+`position` is optional and outside `aps`. The badge is the account unread
+count, incremented per send. Kind defaults before quiet delivery:
 
-| kind        | subtitle without `session_name` | category    | interruption   | relevance |
+| kind        | fallback subtitle | category    | interruption   | relevance |
 |-------------|-------------------|-------------|----------------|-----------|
 | turn_done   | "Finished"        | JCODE_TURN  | active         | 0.6       |
 | turn_error  | "Stopped with an error" | JCODE_TURN | active      | 0.8       |
@@ -173,7 +196,7 @@ Kind mapping:
 | wake        | "Update"          | JCODE_TURN  | active         | 0.5       |
 
 The body supplies the result, failure, or question. The Worker removes
-repeated leading titles, session names, app names, and status labels from the body
+repeated leading titles, subtitles, app names, and status labels from the body
 before applying its length limit. It does not remove matching words inside
 substantive prose. Empty or status-only bodies receive a kind-specific prompt
 to review the result, inspect/retry the failure, respond, or see the update.
@@ -196,19 +219,122 @@ when turn_id present, max 64 bytes).
 
 ## Categories registered by the app
 
-- `JCODE_TURN`: actions `REPLY` (text input, "Reply") and `OPEN` ("Open", foreground).
-- `JCODE_INPUT`: actions `REPLY` (text input, "Answer") and `OPEN`.
+Apple's [UNNotificationCategory.actions](https://developer.apple.com/documentation/usernotifications/unnotificationcategory/actions)
+specifies that banners show only the **first two** registered actions.
 
-Tapping opens the app on `session_id`. Reply sends the text to that session.
-The app suppresses banners in the foreground only for the session on screen.
+| Category | Actions in registration order | Banner actions |
+|---|---|---|
+| `JCODE_TURN` | Reply, Continue, Open | Reply, Continue |
+| `JCODE_INPUT` | Answer, Open | Answer, Open |
+
+Tap the notification body or **Open** (`OPEN`) to foreground the app on that
+session. **Reply** and **Answer** (`REPLY`) accept nonblank text. **Continue**
+(`CONTINUE`) supplies the literal `Continue`. These reply actions don't ask
+iOS to foreground the app. Dismissal and responses without a session ID do nothing.
+
+In the foreground, the iOS delegate suppresses presentation for the visible
+session. Otherwise it requests a banner, list entry and sound. Actual display
+depends on iOS settings, Focus and the payload. Both categories request
+`HiddenPreviewsShowTitle`, so hiding previews may still reveal a session title.
+
+## Simulating alerts
+
+### Desktop preview (offline)
+
+On Linux/Wayland, run either command from the repo root:
+
+```sh
+scripts/mobile-simulator.sh --notifications  # Notification Center
+scripts/mobile-simulator.sh --activities     # Live Activity & Dynamic Island
+```
+
+The installed `jcode-mobile-simulator` accepts the same flags. Put the mode
+first, optionally followed by `--dry-run` or `--rebuild`. The launcher may
+need network access to build and won't fall back to a stale binary. It logs
+build and runtime output, not push history, to
+`${XDG_STATE_HOME:-$HOME/.local/state}/jcode-mobile/simulator.log`.
+With a current Linux or macOS binary, run
+`JCODE_MOBILE_DEMO=notifications target/release/jcode-mobile` directly.
+For activities add `JCODE_MOBILE_ACTIVITY_PREVIEW=1` alongside the demo
+variable. The activity flag alone does **not** enable offline mode.
+
+Both modes use in-memory chats and [synthetic fixtures](../src/app/notification_demo/).
+They exercise `PushEvent` and deep-link routing without sign-in, network or
+real sends. They approximate iOS layout and don't test the native delegate,
+ActivityKit, badges, sounds or APNs delivery.
+
+- **Notifications:** tap a card to open its chat. Hold or right-click for the
+  full text and actions. **Cancel** discards inline input only. **Send** and
+  **Continue** return to the list. Use **View chat** to compare a simulated
+  Cloud reply (**Fix login**) with a laptop draft (**iOS build**).
+  **Notifications** returns to the list. **Replay all** restores dismissed
+  cards without resetting chats or drafts. Reply again to the laptop to see
+  its existing draft preserved.
+- **Banners:** use the arrows to compare completion, error, input and wake.
+  Hold or right-click for the two banner actions. **Quiet** (passive, in
+  Notification Center) and **Chat on screen** deliberately show no banner.
+  **Local wake** models the background fallback without the remote `Update`
+  subtitle. These are examples, not live suppression tests.
+- **Live Activity & Dynamic Island:** cycle through eight states: Mixed,
+  Running, Waiting, Failed, Plan, Workspace, Busy and Ended. Switch between
+  **Lock**, **Compact**, **Expanded**, **Minimal** and **Banner** (an activity
+  alert on a phone without Dynamic Island). Hold or right-click compact or
+  minimal to expand. Tap a row for its chat or the island for the top session.
+  Compare **Workspace** (`W2 D1 +2`) with **Plan** (no location, 3/7 tasks).
+  Try both minimal placements. On **Busy**, choose **Inspect all supplied rows**
+  on Lock or Banner: six rows are supplied for eight agents. **Ended** has
+  only the final **All agents idle** Lock Screen snapshot.
+
+For an offline data check, run `scripts/test-notification-demo.sh` with
+Node 20+, the matching local `../solosystems-backend` and `swiftc`. It checks
+fixtures against the Worker alert builder and account status handler, then
+tests the shared Swift helpers with an ActivityKit stub, not the native UI.
+
+### Apple Simulator (Mac with Xcode)
+
+The five `.apns` fixtures add `Simulator Target Bundle` to the Worker's
+alert payload. Install and open the Simulator build with a **test account**,
+allow notifications (the first Cloud composer send requests permission), then
+background it. Drag a fixture onto Simulator or run with one Simulator booted:
+
+```sh
+xcrun simctl push booted sh.jcode.mobile.rust src/app/notification_demo/needs_input.apns
+```
+
+Substitute `turn_done`, `turn_error`, `wake` or `quiet` for `needs_input`.
+`turn_error` includes a laptop position. `quiet` is a passive `turn_done`
+with no sound, not a fifth kind. Injection bypasses APNs, **not** the app's
+real services. Sample IDs don't name real chats. In a private copy, set
+`session_id`, `aps.thread-id` and `aps.target-content-id` to the same test ID
+to check routing. Cloud replies can send real prompts.
+
+### Native Live Activity preview (Mac with Xcode)
+
+```sh
+python3 scripts/ios-activity-previews.py > "$TMPDIR/JcodeActivityPreviews.swift"
+```
+
+In a separate Xcode project, use the generated file as the **only Swift file**
+in a blank iOS Widget Extension target (iOS 16.2+). It includes the shipping
+attributes and widget, including `@main`. Select an iPhone with Dynamic Island
+and open the Debug preview canvas. There are **29 previews**: eight Lock
+Screens and compact, minimal and expanded islands for seven active states.
+Compare [native rendering](IOS_EXTENSIONS.md#live-activity--dynamic-island)
+without sign-in or APNs. This checks layout, not live updates or delivery.
 
 ## Local fallback previews
 
-When APNs is not live, the app can post a local banner while its connection
-remains alive in the background. The preview uses the latest nonempty assistant
-response after the current user message, never a previous turn's result. Queued
-follow-ups do not hide the current result. A turn with no text response says
-"Finished without a text response" instead of recycling stale text.
+On iOS the app can post a local `JCODE_TURN` alert while its connection stays
+alive in the background. Receiving an APNs token disables this fallback for
+the process. It isn't a retry for missed pushes. Local alerts use the daemon's
+header format, not the Worker's spatial subtitle. They report duration only
+if the app observed the send, never from a reconnect. The app uses the todo
+snapshot when available and otherwise reconstructs progress from the transcript.
+
+The preview uses the latest nonempty assistant response after the current
+user message, never a previous turn's result. Queued follow-ups do not hide
+the current result. A turn with no text response says "Finished without a text
+response" instead of recycling stale text.
 
 Local previews collapse whitespace, strip heading/list/code-emphasis layout,
 and include identical lines only once. They are capped at 180 Unicode characters
@@ -221,6 +347,12 @@ are coalesced, but an identical result from a later turn remains deliverable.
 Without them `/v1/push/send` returns `503 push_not_configured`.
 
 ## Release validation
+
+December 17, 2026: a private daemon and iOS protocol client exercised a
+completion and a question with synthetic prompts. Both requests passed through
+the API Worker's push handler with a test registration and intercepted APNs
+transport. The alerts, category, grouping, collapse ID and badges matched.
+This checks the payload, not delivery to a phone.
 
 Validated on November 6, 2026:
 
@@ -240,7 +372,7 @@ contains a broader managed-cloud branch, so a production rollout must review
 the whole release rather than blindly deploy a notification-only change.
 No production deployment or live test push was performed.
 
-After an approved API rollout and installation of the updated mobile build,
+With the updated daemon and mobile build installed,
 use an owner's test account and paired iPhone to check:
 
 1. Background/lock the phone and trigger completion, error, input-needed, and
@@ -248,11 +380,14 @@ use an owner's test account and paired iPhone to check:
    and body each add distinct information, including long and emoji previews.
 2. Check foreground behavior: the visible session suppresses its banner,
    while an event for another session can still present one.
-3. Tap a banner and verify the correct session opens. Use inline Reply/Answer
-   and verify it reaches that session, not the currently selected tab.
+3. Tap a banner to verify its target. Try Reply, Answer and Continue. Check
+   Cloud delivery, laptop draft-only handling and preservation of existing drafts.
 4. Confirm local fallback and APNs do not both announce the same event, and
    that later turns with identical results are still deliverable.
 5. Inspect grouped notifications and badge reset behavior after foregrounding.
+6. With a matching test Worker and a Dynamic Island iPhone, move a live
+   computer session. Check the tile and alert subtitle, stale fallback,
+   unchanged row links, large text and final idle snapshot.
 
 Do not send test pushes to other users or use production secrets in test logs.
 
@@ -261,9 +396,8 @@ Do not send test pushes to other users or use production secrets in test logs.
 Users run many agents at once. Two rules follow:
 
 1. One aggregate Live Activity for the whole account, not one per session.
-   It shows counts plus the most urgent few sessions, and it is updated by
-   APNs (`apns-push-type: liveactivity`) so it stays current with the app
-   suspended or killed.
+   It shows counts and the most urgent sessions. APNs can update it even
+   while the app is suspended.
 2. Alerts degrade instead of dropping. Bursts become quiet, grouped
    notifications rather than 429s.
 
@@ -291,7 +425,9 @@ Reply `200 {"ok":true,"pushed":N}`.
 
 ### GET /v1/agents/status (app)
 
-`200 {"state": <ContentState>}`, the same merged state that is pushed.
+`200 {"state": <ContentState>}`. The Worker merges host snapshots and adds
+optional [positions](#position-and-alert-subtitles) by session ID. The APNs
+version may contain fewer rows than this response.
 
 ### POST /v1/push/live-tokens (app)
 
@@ -309,20 +445,29 @@ Worker keeps the newest `update` token per device and drops older ones.
 
 ```json
 {
-  "running": 7, "waiting": 1, "errored": 0,
-  "items": [{"id": "session_...", "title": "Fix login", "state": "waiting", "detail": ""}],
-  "updatedAt": 1762590123
+  "running": 0, "waiting": 0, "errored": 1,
+  "items": [{
+    "id": "session_preview_build", "title": "iOS build", "state": "error",
+    "detail": "Signing failed", "origin": "Laptop", "since": 1797580749,
+    "position": {"output": 1, "workspace": 2, "column": 3, "row": 2}
+  }],
+  "todosDone": 0, "todosTotal": 0, "more": 0, "updatedAt": 1797580800
 }
 ```
-`items` has at most 3 entries, ordered waiting, then error, then running
-(newest `since` first within a state). Times are Unix seconds (Int), never
-`Date`, because ActivityKit's push decoder uses the default JSON decoder.
+`items` has at most six entries, ordered waiting, then error, then running
+(newest `since` first within a state). `origin`, `since`, `position`, `plan`
+and per-item `done`, `active`, `total` are optional. `more` counts sessions
+absent from `items`, not rows hidden by the widget. `todosDone` and
+`todosTotal` include omitted sessions.
+Times are Unix seconds (Int), never `Date`, because ActivityKit's push
+decoder uses the default JSON decoder.
 Attributes type: `JcodeAgentsAttributes` with `{"title":"jcode"}`.
 
 ### Live Activity pushes (Worker)
 
-- Merge every fresh host snapshot for the account. If the ContentState
-  (ignoring `updatedAt`) equals the last one pushed, push nothing.
+- Skip unchanged content, ignoring `updatedAt`. A move counts as a change
+  but a focus change alone does not. Drop trailing items as needed to fit the
+  APNs payload, updating `more` without changing counts or overall progress.
 - Topic `<bundle_id>.push-type.liveactivity`, `apns-push-type: liveactivity`.
 - `apns-priority: 10` when `waiting` or `errored` rose, otherwise `5`.
 - Payload `aps: {timestamp, event: "update", content-state, stale-date: now+1200}`.
@@ -343,10 +488,12 @@ Attributes type: `JcodeAgentsAttributes` with `{"title":"jcode"}`.
 
 ### App
 
-- The app runs one activity. When it starts the activity, it requests
-  `pushType: .token` and reports each token. It seeds the activity from
-  `GET /v1/agents/status` and overlays the live state of its own open tabs.
-  It starts the activity when anything is active and ends it when the merged
-  state is empty.
-- The tap URL is `jcode://session/<id>` for the top item, and the item rows
-  link to their own sessions on the Lock Screen.
+- The app overlays its own live tabs on `GET /v1/agents/status`. A mirrored
+  computer transcript is not authoritative for the agent's status. Cloud
+  continuations and locally owned tabs never inherit computer coordinates.
+- On merge, known computer sessions use only live layouts observed within
+  45 seconds. For IDs not yet in the inventory, the app keeps a Worker
+  position only if the status snapshot is at most 45 seconds old.
+- Independently, the [iOS widget](IOS_EXTENSIONS.md#live-activity--dynamic-island)
+  hides all positions when ActivityKit marks the activity stale. Routing
+  still uses `jcode://session/<id>`, never the displayed tile.

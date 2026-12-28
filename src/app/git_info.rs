@@ -1,18 +1,23 @@
-//! Directory-row Git status and read-only details. Git reads never enter the conversation.
-use crate::ink_border::InkBorder;
+//! Git above the editor. Computer presence is display-only, never an SSH target.
+use crate::ink_border::{InkBorder, ink_divider, ink_icon};
 use super::*;
 use gpui::{Animation, AnimationExt as _, Pixels, Transformation, percentage, svg};
 use jcode_mobile_core::git_info::{self, GitSnapshot};
+use jcode_mobile_core::mobile_sync::{GitSummary, SyncedSession};
 
-
+#[path = "git_commits.rs"]
+mod commits;
 #[cfg(test)]
 #[path = "git_info_tests.rs"]
 mod tests;
 
-
-
 /// Folded section length. Longer lists expand in place.
 const FOLD: usize = 5;
+const SUMMARY_FONT: f32 = 11.;
+
+pub(super) fn summary_height() -> f32 {
+    (f32::from(crate::system::fs(SUMMARY_FONT)) * 1.35 + 7.).ceil().max(24.)
+}
 
 /// The pinned todo card's palette, so both overlays read as one family:
 /// purple for refs, blue for local-only work.
@@ -25,7 +30,7 @@ fn rgb8(r: u8, g: u8, b: u8) -> Hsla {
     }
     .into()
 }
-fn ref_color() -> Hsla {
+pub(super) fn ref_color() -> Hsla {
     if crate::system::is_light() {
         rgb8(118, 82, 190)
     } else {
@@ -48,8 +53,7 @@ fn card_fill(t: &Theme) -> Hsla {
     }
 }
 
-/// Fixed row height, scaled with Dynamic Type, so the commit graph's rail
-/// stays continuous from row to row.
+/// Fixed, Dynamic Type-aware height keeps the list's columns aligned.
 fn row_height() -> f32 {
     f32::from(crate::system::fs(28.))
 }
@@ -57,37 +61,6 @@ fn row_height() -> f32 {
 /// Width of `chars` monospace glyphs, for right-aligned numeric columns.
 fn mono_width(chars: usize, size: f32) -> Pixels {
     px((chars as f32 * 0.6 * f32::from(crate::system::fs(size))).ceil() + 1.)
-}
-
-/// One titled section of the widget: an uppercase caption with a count and a
-/// right-aligned summary, then its rows.
-fn git_section(
-    id: &'static str,
-    title: &'static str,
-    count: Option<usize>,
-    summary: Option<AnyElement>,
-    t: &Theme,
-) -> gpui::Div {
-    div()
-        .debug_selector(move || id.into())
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .px(px(14.))
-        .pt(px(10.))
-        .pb(px(4.))
-        .child(
-            git_row()
-                .h(px(24.))
-                .gap(px(6.))
-                .child(label(title, t.text_muted, 10.5).font_weight(gpui::FontWeight::BOLD))
-                .when_some(count, |d, n| {
-                    d.child(label(n.to_string(), t.text_muted, 10.5))
-                })
-                .child(div().flex_1())
-                .children(summary),
-        )
 }
 
 fn git_row() -> gpui::Div {
@@ -235,7 +208,7 @@ mod lifecycle_tests {
         cx.update(init);
         let (view, cx) = cx.add_window_view(fixture_app);
         view.update(cx, |app, cx| {
-            app.session.working_dir = Some("/fixture".into());
+            app.session.working_dir = Some("/fixture/src".into());
             app.session.session_id = Some("fixture-session".into());
             app.open_git(cx);
             assert!(app.git_info.open && !app.git_info.loading);
@@ -282,7 +255,10 @@ mod lifecycle_tests {
                 );
                 assert!(app.git_info.loading && app.git_info.snapshot.is_none());
             }
+            assert!(app.session.repo_root.is_none());
             app.finish_git(&account, generation, &context, Ok(snapshot("main")), cx);
+            assert_eq!(app.session.repo_root.as_deref(), Some("/fixture"));
+            assert_eq!(app.session.git_branch, Some(("/fixture/src".into(), "main".into())));
             assert!(!app.git_info.loading);
             assert_eq!(app.git_info.snapshot.as_ref().unwrap().branch, "main");
             app.refresh_git(cx);
@@ -382,9 +358,31 @@ pub(super) struct GitState {
 }
 
 impl MobileApp {
-    /// Preview-only fixtures for `JCODE_MOBILE_DEMO=git[-expanded|-loading|-error|-clean]`.
+    /// Preview-only fixtures for `JCODE_MOBILE_DEMO=git[-row|-expanded|-loading|-error|-clean]`.
     pub fn seed_git_demo(&mut self, demo: &str) {
-        self.git_info.open = true;
+        self.git_info.open = demo != "git-row";
+        if demo == "git-row" {
+            self.session.working_dir = Some("/home/demo/jcode-mobile".into());
+            self.session.session_id = Some("demo".into());
+            self.session.is_processing = true;
+            let mut entry = TranscriptEntry {
+                id: 100, role: Role::Assistant, text: String::new(), reasoning: String::new(),
+                tool_calls: vec![], is_streaming: false, is_queued: false,
+            };
+            for (name, intent, bytes) in [
+                ("read", "Check the composer layout", 780),
+                ("agentgrep", "Find every usage of the shared Git status renderer", 18_800),
+                ("bash", "Run the mobile tests", 52_000),
+            ] {
+                entry.tool_calls.push(jcode_mobile_core::ToolCall {
+                    id: name.into(), name: name.into(),
+                    preview: None,
+                    input: serde_json::json!({"intent": intent}).to_string(),
+                    output: "x".repeat(bytes), status: ToolStatus::Succeeded,
+                });
+            }
+            self.session.transcript.push(entry);
+        }
         let expanded = demo == "git-expanded";
         self.git_info.show_all_files = expanded;
         self.git_info.show_all_commits = expanded;
@@ -397,6 +395,7 @@ impl MobileApp {
                 let clean = demo == "git-clean";
                 self.git_info.snapshot = Some(GitSnapshot {
                     root: "/home/demo/jcode-mobile".into(),
+                    commits: None,
                     branch: if clean { "main".into() } else { "feat/git-widget-redesign".into() },
                     status: if clean {
                         String::new()
@@ -430,26 +429,44 @@ impl MobileApp {
             div()
                 .flex()
                 .gap(px(6.))
-                .child(label(format!("+{added}"), t.ok, 10.5))
+                .child(label(format!("+{added}"), t.metric_colors().0, 10.5))
                 .child(label(format!("−{removed}"), t.error, 10.5))
                 .into_any_element()
         });
-        let mut section = git_section(
-            "git-overview",
-            "CHANGES",
-            Some(files.len()).filter(|n| *n > 0),
-            totals,
-            t,
-        );
+        let mut section = div()
+            .debug_selector(|| "git-overview".into())
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .px(px(14.));
         if files.is_empty() {
             return section
-                .child(
-                    git_row()
-                        .h(px(row_height()))
-                        .child(label("✓", t.ok, 12.).flex_none().w(px(18.)).text_center())
-                        .child(label("Working tree clean", t.text_secondary, 12.5)),
-                )
+                .child(label("Working tree clean", t.text_muted, 11.).py(px(6.)))
                 .into_any_element();
+        }
+        let expanded = self.git_info.show_all_files;
+        let toggle = git_row()
+            .id("git-more-files")
+            .debug_selector(|| "git-more-files".into())
+            .a11y_button("Toggle changed files")
+            .h(px(44.))
+            .cursor_pointer()
+            .child(label(if expanded { "▴" } else { "▾" }, t.text_muted, 11.))
+            .child(
+                label(format!("Changes ({})", files.len()), t.text_secondary, 11.5)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+            )
+            .children(totals)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.git_info.show_all_files = !this.git_info.show_all_files;
+                cx.notify();
+            }));
+        section = section.child(toggle);
+        if !expanded {
+            return section.into_any_element();
         }
         let rows: Vec<_> = files
             .iter()
@@ -473,12 +490,7 @@ impl MobileApp {
             .map(|(_, _, (_, r))| r.chars().count())
             .max()
             .unwrap_or(0);
-        let limit = if self.git_info.show_all_files {
-            rows.len()
-        } else {
-            FOLD
-        };
-        for (code, path, (plus, minus)) in rows.iter().take(limit) {
+        for (code, path, (plus, minus)) in &rows {
             let (badge, tint) = status_badge(code, t);
             let (dir, name) = split_path(path);
             let deleted = badge == "D";
@@ -526,7 +538,11 @@ impl MobileApp {
                         d.child(
                             label(
                                 plus.clone(),
-                                if plus == "bin" { t.text_muted } else { t.ok },
+                                if plus == "bin" {
+                                    t.text_muted
+                                } else {
+                                    t.metric_colors().0
+                                },
                                 11.,
                             )
                             .flex_none()
@@ -544,160 +560,7 @@ impl MobileApp {
                     }),
             );
         }
-        if rows.len() > FOLD {
-            section = section.child(self.git_more_toggle(
-                "git-more-files",
-                "Toggle all changed files",
-                self.git_info.show_all_files,
-                rows.len() - FOLD,
-                "files",
-                t,
-                cx,
-                |this| this.git_info.show_all_files = !this.git_info.show_all_files,
-            ));
-        }
         section.into_any_element()
-    }
-
-    /// Recent commits as a timeline: a continuous rail with one node per
-    /// commit. Local commits the upstream lacks are blue.
-    fn render_git_commits(
-        &self,
-        snapshot: &GitSnapshot,
-        t: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let commits: Vec<_> = snapshot
-            .recent_commits
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        let summary = (snapshot.ahead > 0).then(|| {
-            label(format!("{} unpushed", snapshot.ahead), local_color(), 10.5).into_any_element()
-        });
-        let mut section = git_section("git-commits", "COMMITS", None, summary, t);
-        if commits.is_empty() {
-            return section
-                .child(git_row().h(px(row_height())).child(label(
-                    "No commits yet",
-                    t.text_muted,
-                    12.,
-                )))
-                .into_any_element();
-        }
-        let limit = if self.git_info.show_all_commits {
-            commits.len()
-        } else {
-            FOLD
-        };
-        let shown = commits.len().min(limit);
-        let h = row_height();
-        let rail = t.border_focus;
-        for (i, line) in commits.iter().take(limit).enumerate() {
-            let (hash, subject, age) = commit_columns(line);
-            let local = (i as u32) < snapshot.ahead;
-            let head = i == 0;
-            let node = if local {
-                local_color()
-            } else if head {
-                t.text_secondary
-            } else {
-                t.text_muted
-            };
-            // The rail continues below the node while older history exists.
-            let more_below = i + 1 < shown || commits.len() > shown;
-            let segment = |top: bool, color: Hsla| {
-                div()
-                    .absolute()
-                    .when(top, |d| d.top_0())
-                    .when(!top, |d| d.bottom_0())
-                    .h(px(h / 2.))
-                    .left(px(8.))
-                    .w(px(2.))
-                    .bg(color)
-            };
-            section = section.child(
-                git_row()
-                    .h(px(h))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(18.))
-                            .h_full()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(i > 0, |d| {
-                                d.child(segment(true, if local { local_color() } else { rail }))
-                            })
-                            .when(more_below, |d| {
-                                d.child(segment(
-                                    false,
-                                    if (i as u32 + 1) < snapshot.ahead {
-                                        local_color()
-                                    } else {
-                                        rail
-                                    },
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .size(px(if head { 10. } else { 8. }))
-                                    .rounded_full()
-                                    .border_2()
-                                    .border_color(node)
-                                    .bg(if head { node } else { card_fill(t) }),
-                            ),
-                    )
-                    .child(label(hash.chars().take(7).collect::<String>(), if local { local_color() } else { ref_color() }, 11.).flex_none())
-                    .child(label(subject.to_owned(), if head { t.text } else { t.text_secondary }, 12.5).flex_1().min_w_0().w_full().min_w_0().truncate())
-                    .child(label(compact_age(age), t.text_muted, 10.5).flex_none()),
-            );
-        }
-        if commits.len() > FOLD {
-            section = section.child(self.git_more_toggle(
-                "git-more-commits",
-                "Toggle all recent commits",
-                self.git_info.show_all_commits,
-                commits.len() - FOLD,
-                "commits",
-                t,
-                cx,
-                |this| this.git_info.show_all_commits = !this.git_info.show_all_commits,
-            ));
-        }
-        section.into_any_element()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn git_more_toggle(
-        &self,
-        id: &'static str,
-        a11y: &'static str,
-        expanded: bool,
-        hidden: usize,
-        noun: &'static str,
-        t: &Theme,
-        cx: &mut Context<Self>,
-        toggle: fn(&mut Self),
-    ) -> gpui::Stateful<gpui::Div> {
-        git_row()
-            .id(id)
-            .debug_selector(move || id.into())
-            .a11y_button(a11y)
-            .h(px(32.))
-            .pl(px(26.))
-            .cursor_pointer()
-            .child(label(
-                if expanded { "Show fewer".to_string() } else { format!("{hidden} more {noun}") },
-                t.text_muted,
-                11.,
-            ))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                toggle(this);
-                cx.notify();
-            }))
     }
 
     /// Placeholder rows shaped like the loaded widget, breathing gently.
@@ -738,8 +601,7 @@ impl MobileApp {
             .flex()
             .flex_col()
             .pb(px(8.))
-            .child(block("CHANGES", &[0.7, 0.5, 0.62]))
-            .child(block("COMMITS", &[0.8, 0.66, 0.74, 0.5]));
+            .child(block("COMMITS", &[0.8, 0.66, 0.74, 0.5, 0.7]));
         if crate::system::reduce_motion() {
             return body.opacity(0.5).into_any_element();
         }
@@ -764,7 +626,14 @@ impl MobileApp {
     fn open_git(&mut self, cx: &mut Context<Self>) {
         self.git_info.open = true;
         haptics::play(Haptic::Light);
-        self.refresh_git(cx);
+        if self.is_local_chat() {
+            // Changes from the next heartbeat flow directly into this card.
+            self.git_info.context = Some(self.git_context());
+        } else if self.git_info.snapshot.is_none() {
+            self.refresh_git(cx);
+        } else if !self.git_info.loading && !self.offline {
+            self.refresh_git_with(true, cx);
+        }
         cx.notify();
     }
 
@@ -773,6 +642,7 @@ impl MobileApp {
     }
 
     fn refresh_git_with(&mut self, keep_snapshot: bool, cx: &mut Context<Self>) {
+        if self.execution_session() || self.is_local_chat() { return; }
         let context = self.git_context();
         self.git_info.context = Some(context.clone());
         if !keep_snapshot { self.git_info.snapshot = None; }
@@ -811,7 +681,13 @@ impl MobileApp {
         if self.git_info.context.as_ref().is_some_and(|c| *c != self.git_context()) {
             self.git_info = GitState::default();
         }
-        if self.offline || self.is_local_chat() || self.git_info.loading
+        if self.is_local_chat() {
+            if self.computer_git().is_none() || self.git_info.snapshot.is_some() {
+                self.git_info = GitState::default();
+            }
+            return;
+        }
+        if self.offline || self.execution_session() || self.git_info.loading
             || self.account.is_none() || self.session.working_dir.is_none()
             || self.session.phase != ConnectionPhase::Connected
         {
@@ -822,23 +698,71 @@ impl MobileApp {
         }
     }
 
-    /// Compact branch/worktree status next to the directory. Unknown and
-    /// non-repository states are omitted, never presented as a clean tree.
-    pub(super) fn render_git_summary(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let snapshot = self.git_info.snapshot.as_ref()?;
-        if self.is_local_chat() || self.git_info.context.as_ref().is_some_and(|c| *c != self.git_context()) {
-            return None;
-        }
-        let text = summary_label(snapshot);
-        Some(div().id("composer-git-status").debug_selector(|| "composer-git-status".into())
-            .flex_shrink_1().min_w_0().max_w(px(150.)).truncate()
-            .text_size(crate::system::fs(10.5)).text_color(t.text_muted)
-            .cursor_pointer().a11y_button(format!("Git status: {text}"))
-            .child(text).on_click(cx.listener(|this, _, _, cx| {
-                this.open_git(cx);
-                cx.stop_propagation();
-            }))
-            .into_any_element())
+    fn computer_git(&self) -> Option<&GitSummary> {
+        if self.session.phase != ConnectionPhase::Connected { return None; }
+        self.computer_session(self.active_tab).and_then(SyncedSession::live_git)
+    }
+
+    /// Unknown and non-repository states take no space. Only the active chat
+    /// owns the button, and the branch yields to counts on a narrow screen.
+    pub(super) fn render_git_summary(
+        &self,
+        width: f32,
+        t: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let cloud;
+        let git = if self.is_local_chat() {
+            self.computer_git()?
+        } else {
+            if self.execution_session() || self.git_info.context.as_ref().is_some_and(|c| *c != self.git_context()) {
+                return None;
+            }
+            cloud = cloud_summary(self.git_info.snapshot.as_ref()?);
+            &cloud
+        };
+        let cell = f32::from(crate::system::fs(SUMMARY_FONT)) * 0.6;
+        // Only the space after the folder belongs to Git. Reserve the branch
+        // icon, one chevron cell, and gaps between the four mandatory items.
+        let inset = 4.;
+        let icon = 13.;
+        let gap = 6.;
+        let cells = ((width - 2. * inset - icon - cell - 3. * gap) / cell) as usize;
+        let labels = summary_labels(git, cells);
+        let (green, amber, red) = t.metric_colors();
+        let status_color = if git.changed == 0 && git.untracked == 0 { green } else { amber };
+        let stat = |s: String, color| label(s, color, SUMMARY_FONT).flex_none();
+        Some(
+            div()
+                .id("composer-git-status")
+                .debug_selector(|| "composer-git-status".into())
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .px(px(inset))
+                .gap(px(gap))
+                .h(px(summary_height()))
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .cursor_pointer()
+                .active(|s| s.opacity(0.65))
+                .a11y_button(format!("Git status: {}", git_detail(git)))
+                .child(ink_icon("icons/git-branch.svg", icon, icon, ref_color()))
+                .child(label(git.branch.clone(), ref_color(), SUMMARY_FONT).flex_1().min_w_0().truncate())
+                .child(stat(labels.status, status_color))
+                .when_some(labels.sync, |row, sync| row.child(stat(sync, local_color())))
+                .when_some(labels.diff, |row, (plus, minus)| {
+                    row.child(stat(plus, green)).child(stat(minus, red))
+                })
+                .child(stat("›".into(), t.text_secondary))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    window.blur(cx);
+                    this.open_git(cx);
+                    cx.stop_propagation();
+                }))
+                .into_any_element(),
+        )
     }
 
     /// Shared by service completion and deterministic fake-result tests.
@@ -858,8 +782,21 @@ impl MobileApp {
         }
         self.git_info.loading = false;
         match result {
-            Ok(snapshot) => self.git_info.snapshot = Some(snapshot),
+            Ok(snapshot) => {
+                // The badge follows the active tab, but a long press on a
+                // parked tab must still use that tab's own repository root.
+                self.session.repo_root = jcode_mobile_core::prefs::normalize_dir(&snapshot.root)
+                    .filter(|root| context.2.as_deref().is_some_and(|cwd| {
+                        std::path::Path::new(cwd).starts_with(root)
+                    }));
+                self.session.git_branch = self.session.repo_root.as_ref()
+                    .and_then(|_| Some((context.2.clone()?, snapshot.branch.clone())));
+                self.git_info.snapshot = Some(snapshot);
+            }
             Err(e) if e == jcode_mobile_core::git_info::NOT_A_REPOSITORY => {
+                self.session.repo_root = None;
+                self.session.git_branch = None;
+                self.git_info.snapshot = None;
                 self.git_info.error = Some(format!(
                     "{e}. Open a session in a project folder to see its Git status."
                 ))
@@ -872,6 +809,9 @@ impl MobileApp {
     pub(super) fn render_git_panel(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.git_info;
         let snapshot = state.snapshot.as_ref();
+        let computer = self.computer_git();
+        let cloud = snapshot.map(cloud_summary);
+        let summary = computer.or(cloud.as_ref());
         let calm = crate::system::reduce_motion();
         let pressed = t.surface_elevated;
         // Ids stay literal at each call site so coverage inventory names them.
@@ -886,29 +826,13 @@ impl MobileApp {
                 .cursor_pointer()
                 .active(move |s| s.bg(pressed))
         };
-        let chip = |text: String, color: Hsla| {
-            div()
-                .flex_none()
-                .h(px(20.))
-                .px(px(7.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .bg(with_alpha(color, 0.15))
-                .child(label(text, color, 11.).font_weight(gpui::FontWeight::BOLD))
-        };
-
-        let refresh_icon =
+        let refresh_color = if state.loading { t.text_muted } else { t.text_secondary };
+        let refresh_icon = if state.loading && !calm {
+            // Rotation requires GPUI's transformable SVG element.
             svg()
                 .path("icons/refresh.svg")
                 .size(px(17.))
-                .text_color(if state.loading {
-                    t.text_muted
-                } else {
-                    t.text_secondary
-                });
-        let refresh_icon = if state.loading && !calm {
-            refresh_icon
+                .text_color(refresh_color)
                 .with_animation(
                     "git-refresh-spin",
                     Animation::new(std::time::Duration::from_millis(900)).repeat(),
@@ -916,7 +840,7 @@ impl MobileApp {
                 )
                 .into_any_element()
         } else {
-            refresh_icon.into_any_element()
+            ink_icon("icons/refresh.svg", 17., 17., refresh_color).into_any_element()
         };
         let header = div()
             .flex_none()
@@ -928,44 +852,39 @@ impl MobileApp {
             .gap(px(7.))
             .ink_bottom(t.text_muted)
             .child(
-                svg()
-                    .path("icons/git-branch.svg")
-                    .size(px(16.))
-                    .flex_none()
-                    .text_color(ref_color()),
+                label("Commits", t.text_strong, 14.)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .flex_none(),
             )
-            .child(
-                label(
-                    snapshot.map_or_else(|| "Git".to_owned(), |s| s.branch.clone()),
-                    if snapshot.is_some() {
-                        ref_color()
-                    } else {
-                        t.text_secondary
-                    },
-                    14.,
+            .when_some(summary, |d, git| {
+                d.child(ink_icon("icons/git-branch.svg", 13., 13., ref_color()))
+                .child(
+                    label(git.branch.clone(), ref_color(), 11.)
+                        .min_w_0()
+                        .truncate(),
                 )
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .min_w_0()
-                .w_full().min_w_0().truncate(),
-            )
-            .when_some(snapshot.filter(|s| s.ahead > 0), |d, s| d.child(chip(format!("↑{}", s.ahead), local_color())))
-            .when_some(snapshot.filter(|s| s.behind > 0), |d, s| d.child(chip(format!("{} behind", s.behind), t.warning)))
-            .child(div().flex_1())
-            .child(
-                icon_button(
-                    div()
-                        .id("refresh-git")
-                        .debug_selector(|| "refresh-git".into()),
-                    "Refresh Git information",
-                )
-                .when(!state.loading, |d| {
-                    d.on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_git(cx);
-                        cx.notify();
-                    }))
+                .when(git.behind > 0, |d| {
+                    d.child(label(format!("↓{}", git.behind), t.warning, 10.5).truncate())
                 })
-                .child(refresh_icon),
-            )
+            })
+            .child(div().flex_1())
+            .when(computer.is_none(), |d| {
+                d.child(
+                    icon_button(
+                        div()
+                            .id("refresh-git")
+                            .debug_selector(|| "refresh-git".into()),
+                        "Refresh Git information",
+                    )
+                    .when(!state.loading, |d| {
+                        d.on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_git(cx);
+                            cx.notify();
+                        }))
+                    })
+                    .child(refresh_icon),
+                )
+            })
             .child(
                 icon_button(
                     div().id("close-git").debug_selector(|| "close-git".into()),
@@ -986,7 +905,14 @@ impl MobileApp {
             .flex()
             .flex_col()
             .pb(px(8.));
-        let body = if let Some(error) = state.error.clone() {
+        let body = if let Some(git) = computer {
+            body.child(
+                div()
+                    .debug_selector(|| "git-computer".into())
+                    .flex_none()
+                    .child(self.render_git_commits(git, None, t, cx)),
+            )
+        } else if let Some(error) = state.error.clone() {
             body.child(
                 div()
                     .px(px(14.))
@@ -1007,10 +933,15 @@ impl MobileApp {
                     )
                     .child(label(error, t.text_secondary, 12.5).flex_1().min_w_0()),
             )
-        } else if let Some(snapshot) = snapshot {
-            body.child(self.render_git_changes(snapshot, t, cx))
-                .child(div().mx(px(14.)).my(px(4.)).h(px(1.)).bg(t.border))
-                .child(self.render_git_commits(snapshot, t, cx))
+        } else if let (Some(snapshot), Some(git)) = (snapshot, cloud.as_ref()) {
+            body.child(self.render_git_commits(git, Some(snapshot), t, cx))
+                .child(
+                    ink_divider(t.border)
+                        .mx(px(14.))
+                        .my(px(4.))
+                        .flex_none(),
+                )
+                .child(self.render_git_changes(snapshot, t, cx))
         } else if state.loading {
             body.child(self.render_git_skeleton(t))
         } else {
@@ -1080,11 +1011,67 @@ impl MobileApp {
     }
 }
 
-fn summary_label(snapshot: &GitSnapshot) -> String {
-    let changed = snapshot.status.lines().filter(|line| status_columns(line).is_some()).count();
-    let state = if changed == 0 { "clean".to_string() } else { format!("{changed} changed") };
-    let mut text = format!("{} · {state}", snapshot.branch);
-    if snapshot.ahead > 0 { text.push_str(&format!(" ↑{}", snapshot.ahead)); }
-    if snapshot.behind > 0 { text.push_str(&format!(" ↓{}", snapshot.behind)); }
-    text
+fn cloud_summary(snapshot: &GitSnapshot) -> GitSummary {
+    let mut changed = 0;
+    let mut untracked = 0;
+    for line in snapshot.status.lines() {
+        if line.starts_with("?? ") { untracked += 1; } else { changed += 1; }
+    }
+    let diff = (!snapshot.diff_stat.is_empty()).then(|| diff_totals(&snapshot.diff_stat));
+    GitSummary {
+        branch: snapshot.branch.clone(), changed, untracked,
+        commits: snapshot.commits.clone(),
+        ahead: snapshot.ahead, behind: snapshot.behind,
+        head: snapshot.recent_commits.lines().next().map(|line| commit_columns(line).0.to_owned()),
+        added: diff.map(|v| v.0), removed: diff.map(|v| v.1),
+    }
+}
+
+fn git_detail(git: &GitSummary) -> String {
+    let mut parts = vec![git.branch.clone()];
+    if git.changed == 0 && git.untracked == 0 { parts.push("Working tree clean".into()); }
+    for (count, label) in [(git.changed, "changed"), (git.untracked, "untracked"),
+                           (git.ahead, "ahead"), (git.behind, "behind")] {
+        if count > 0 { parts.push(format!("{count} {label}")); }
+    }
+    if let (Some(added), Some(removed)) = (git.added, git.removed) {
+        parts.push(format!("{added} additions, {removed} deletions"));
+    }
+    parts.join(" · ")
+}
+
+struct SummaryLabels {
+    status: String,
+    sync: Option<String>,
+    diff: Option<(String, String)>,
+}
+
+/// Keep the status and at least a short branch visible before optional counts.
+/// The button always announces the complete summary, even at large text sizes.
+fn summary_labels(git: &GitSummary, cells: usize) -> SummaryLabels {
+    let mut status = match (git.changed, git.untracked) {
+        (0, 0) => "✓ clean".to_owned(),
+        (0, n) => format!("?{n}"),
+        (n, 0) => format!("~{n}"),
+        (n, m) => format!("~{n} ?{m}"),
+    };
+    let mut remaining = cells.saturating_sub(6);
+    if status.chars().count() > remaining {
+        let total = u64::from(git.changed) + u64::from(git.untracked);
+        status = if total == 0 { "✓".into() } else { format!("±{total}") };
+        if status.chars().count() > remaining.max(4) { status = "±".into(); }
+    }
+    remaining = remaining.saturating_sub(status.chars().count());
+    let sync = match (git.ahead, git.behind) {
+        (0, 0) => None,
+        (n, 0) => Some(format!("↑{n}")),
+        (0, n) => Some(format!("↓{n}")),
+        (n, m) => Some(format!("↑{n} ↓{m}")),
+    }.filter(|s| s.chars().count() + 2 <= remaining);
+    if let Some(s) = &sync { remaining -= s.chars().count() + 2; }
+    let diff = git.added.zip(git.removed)
+        .filter(|&(a, r)| a != 0 || r != 0)
+        .map(|(a, r)| (format!("+{a}"), format!("−{r}")))
+        .filter(|(a, r)| a.chars().count() + r.chars().count() + 4 <= remaining);
+    SummaryLabels { status, sync, diff }
 }

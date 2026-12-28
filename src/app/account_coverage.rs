@@ -227,18 +227,61 @@ fn pending_external_prompts_stay_owned_by_their_session_tabs(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn settings_new_clear_delete_guard_and_signout_controls_are_hit_tested(cx: &mut TestAppContext) {
+fn original_cloud_button_keeps_execution_draft_and_reuses_machine_tab(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx);
+    let execution = view.update(cx, |app, cx| {
+        app.account = Some(account());
+        app.session.session_id = Some("session_exec-fixture".into());
+        app.session.phase = ConnectionPhase::Sleeping;
+        app.composer.update(cx, |input, cx| input.set_text("unsent on demand", cx));
+        app.screen = Screen::Settings;
+        cx.notify();
+        app.active_tab
+    });
+    settle_settings_fixture(&view, cx);
+    tap(cx, "settings-cloud");
+    tap(cx, "open-original-cloud");
+    let original = view.update(cx, |app, cx| {
+        assert!(matches!(app.screen, Screen::Chat));
+        assert_ne!(app.active_tab, execution);
+        assert!(app.composer.read(cx).text().is_empty());
+        assert!(app.connection.is_none());
+        let id = app.active_tab;
+        app.session.session_id = Some("session_original".into());
+        app.composer.update(cx, |input, cx| input.set_text("original draft", cx));
+        app.focus_tab(execution, cx);
+        assert!(app.execution_session());
+        assert_eq!(app.composer.read(cx).text(), "unsent on demand");
+        assert!(matches!(app.session.phase, ConnectionPhase::Sleeping));
+        app.screen = Screen::Settings;
+        cx.notify();
+        id
+    });
+    settle_settings_fixture(&view, cx);
+    tap(cx, "settings-cloud");
+    tap(cx, "open-original-cloud");
+    view.read_with(cx, |app, cx| {
+        assert_eq!(app.active_tab, original);
+        assert_eq!(app.tab_order.len(), 2);
+        assert_eq!(app.session.session_id.as_deref(), Some("session_original"));
+        assert_eq!(app.composer.read(cx).text(), "original draft");
+    });
+}
+
+#[gpui::test]
+fn clear_requires_a_second_tap_on_the_same_idle_cloud_tab(cx: &mut TestAppContext) {
     let (view, cx) = mount(cx);
     view.update(cx, |app, cx| {
         app.account = Some(account());
-        app.screen = Screen::Settings;
+        app.screen = Screen::Chat;
+        app.tab_menu = Some(app.active_tab);
+        app.session.phase = ConnectionPhase::Connected;
+        app.session.session_id = Some("session_first".into());
         cx.notify();
     });
-    settle_settings_fixture(&view, cx);
-    tap(cx, "new");
+    draw(cx);
+    assert!(cx.debug_bounds("tm-clear").is_none());
     view.update(cx, |app, cx| {
-        assert!(matches!(app.screen, Screen::Chat));
-        assert_eq!(app.tab_order.len(), 2);
         app.session.transcript.push(TranscriptEntry {
             id: 1,
             role: Role::User,
@@ -248,18 +291,74 @@ fn settings_new_clear_delete_guard_and_signout_controls_are_hit_tested(cx: &mut 
             is_streaming: false,
             is_queued: false,
         });
-        app.screen = Screen::Settings;
+        app.session.is_processing = true;
         cx.notify();
     });
-    settle_settings_fixture(&view, cx);
-    tap(cx, "clear");
+    draw(cx);
+    assert!(cx.debug_bounds("tm-clear").is_none());
     view.update(cx, |app, cx| {
+        app.session.is_processing = false;
+        app.session.phase = ConnectionPhase::Disconnected;
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("tm-clear").is_none());
+    view.update(cx, |app, cx| {
+        app.session.phase = ConnectionPhase::Connected;
+        cx.notify();
+    });
+    tap(cx, "tm-clear");
+    tap(cx, "tm-clear-cancel");
+    view.update(cx, |app, cx| {
+        assert_eq!(app.session.transcript.len(), 1);
+        assert!(app.tab_menu.is_none());
+        app.tab_menu = Some(app.active_tab);
+        cx.notify();
+    });
+    tap(cx, "tm-clear");
+    view.update(cx, |app, cx| {
+        app.session.session_id = Some("session_second".into());
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("tm-clear-confirm").is_none());
+    tap(cx, "tm-clear");
+    view.read_with(cx, |app, _| assert_eq!(app.session.transcript.len(), 1));
+    tap(cx, "tm-clear-confirm");
+    view.read_with(cx, |app, _| {
         assert!(app.session.transcript.is_empty());
-        assert!(matches!(app.screen, Screen::Chat));
+        assert!(app.tab_menu.is_none() && app.screen == Screen::Chat);
+    });
+}
+
+#[gpui::test]
+fn settings_disclosures_guard_account_actions_and_keep_defaults(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx);
+    view.update(cx, |app, cx| {
+        app.account = Some(account());
         app.screen = Screen::Settings;
         cx.notify();
     });
     settle_settings_fixture(&view, cx);
+    for id in ["new", "clear", "settings-use-defaults", "delete-account", "sign-out",
+        "diagnostics-choice", "open-original-cloud", "follow-ring", "gesture-zones"] {
+        assert!(cx.debug_bounds(id).is_none(), "unexpected control {id}");
+    }
+    tap(cx, "settings-account");
+    assert!(cx.debug_bounds("settings-use-defaults").is_none());
+    view.update(cx, |app, cx| {
+        app.delete_step = 1;
+        cx.notify();
+    });
+    tap(cx, "settings-devices");
+    assert!(cx.debug_bounds("delete-account").is_none());
+    assert!(cx.debug_bounds("follow-ring").is_some());
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.delete_step, 0);
+        assert_eq!(app.prefs, Prefs::default());
+    });
+    tap(cx, "settings-account");
+    assert!(cx.debug_bounds("follow-ring").is_none());
     tap(cx, "delete-account");
     tap(cx, "delete-account");
     view.read_with(cx, |app, _| {
@@ -330,6 +429,45 @@ fn deferred_prompt_dispatch_waits_for_ready_session_and_preserves_live_draft(
             "completion dispatched twice"
         );
         assert!(app.connection.is_none());
+    });
+}
+
+#[gpui::test]
+fn brief_path_loss_defers_a_parked_request_without_replacing_the_draft(cx: &mut TestAppContext) {
+    use crate::notify::PushEvent::NetworkUnavailable;
+    let (view, cx) = mount(cx);
+    view.update(cx, |app, cx| {
+        app.account = Some(account());
+        app.on_deep_link(crate::ios_ext::DeepLink::NewSession { prompt: Some("review me".into()) }, cx);
+        let tab = app.active_tab;
+        app.composer.update(cx, |input, cx| {
+            input.set_text("still typing", cx);
+            input.select_all_text(cx);
+        });
+        app.new_tab(cx);
+        app.on_push(NetworkUnavailable(true), cx);
+        app.flush_pending_send(cx);
+        app.on_push(NetworkUnavailable(false), cx);
+        assert!(app.session.transcript.is_empty());
+        app.focus_tab(tab, cx);
+        app.session.phase = ConnectionPhase::Connected;
+        app.session.session_id = Some("just-assigned".into());
+        for _ in 0..2 {
+            app.flush_pending_send(cx);
+            app.restore_recalled_prompt(cx);
+        }
+        assert!(app.auto_send.is_none() && app.session.transcript.is_empty());
+        assert_eq!(app.composer.read(cx).selected_text(), "still typing");
+        assert_eq!(app.session.take_recalled_prompt(), Some(("review me".into(), Vec::new())));
+        assert!(!app.session.has_recalled_prompt());
+        // A fresh, explicit request on the new path still works exactly once.
+        app.on_deep_link(crate::ios_ext::DeepLink::NewSession { prompt: Some("new request".into()) }, cx);
+        app.session.phase = ConnectionPhase::Connected;
+        app.session.session_id = Some("new-session".into());
+        app.flush_pending_send(cx);
+        app.flush_pending_send(cx);
+        assert_eq!(app.session.transcript.len(), 1);
+        assert_eq!(app.session.transcript[0].text, "new request");
     });
 }
 

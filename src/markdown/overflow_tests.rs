@@ -16,9 +16,11 @@ impl Render for Fixture {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::pure_black();
         let content = if self.code_only {
-            code_block(&self.source, &theme, 0)
+            let pane = code_block(&self.source, &theme, 0)
                 .track_scroll(&self.scroll)
-                .debug_selector(|| "code-pane".into())
+                .debug_selector(|| "code-pane".into());
+            code_frame(pane, &theme)
+                .debug_selector(|| "code-frame".into())
                 .into_any_element()
         } else {
             // Reasoning and answer coexist within one transcript row. Their
@@ -28,7 +30,7 @@ impl Render for Fixture {
                 .flex()
                 .flex_col()
                 .child(render_reasoning(&self.source, &theme))
-                .child(render(&self.source, &theme))
+                .child(render(&self.source, &theme, Source::Reply))
                 .into_any_element()
         };
         div().w(px(self.width)).whitespace_nowrap().child(
@@ -64,7 +66,10 @@ fn long_indented_code_keeps_literal_lines_and_scrolls_to_the_end(cx: &mut TestAp
             });
             cx.update(|window, cx| window.draw(cx).clear(cx));
             let pane = cx.debug_bounds("code-pane").expect("code pane laid out");
-            assert!(pane.size.width <= px(width));
+            let frame = cx.debug_bounds("code-frame").expect("stationary border");
+            assert_eq!(frame.size.width, px(width));
+            assert_eq!(pane.left(), frame.left() + px(4.));
+            assert_eq!(pane.right(), frame.right() - px(4.));
             assert!(
                 pane.size.height <= crate::system::fs(18.) * 2. + px(24.),
                 "two literal lines must not become hundreds of indented soft wraps: {pane:?}"
@@ -86,6 +91,8 @@ fn long_indented_code_keeps_literal_lines_and_scrolls_to_the_end(cx: &mut TestAp
                 modifiers: Modifiers::default(),
             });
             cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(cx.debug_bounds("code-frame"), Some(frame));
+            assert_eq!(cx.debug_bounds("code-pane"), Some(pane));
             view.read_with(cx, |view, _| {
                 assert_eq!(
                     view.scroll.offset(),
@@ -146,10 +153,16 @@ struct ListFixture;
 impl Render for ListFixture {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::pure_black();
-        let text = ParsedInline::new(
+        let parsed = parse_markdown(
             "Nested **rich text** should wrap onto multiple readable lines instead of painting beyond the right edge of a narrow transcript.",
         );
-        let mut row = list_row("999.".into(), 2, &text, &theme, StreamFade::default());
+        let text = inline(
+            parsed.0[0].inline().unwrap(),
+            &theme,
+            StreamFade::default(),
+            0,
+        );
+        let mut row = list_row(Some(Marker::Number(999)), 2, text, &theme);
         assert_eq!(
             row.style()
                 .display

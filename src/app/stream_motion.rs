@@ -1,5 +1,5 @@
-//! Paint-only streaming motion. Native `ScrollHandle::scroll_to_bottom` remains
-//! the layout-time authority: no animation frame writes a scroll offset.
+//! Streaming remains paint-only. A one-shot history prepend separately anchors
+//! the reader against the first native layout containing the new prefix.
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -15,6 +15,12 @@ const EASE: Duration = Duration::from_millis(120);
 
 #[derive(Default, Debug)]
 struct Motion {
+    prepend_from: Option<Pixels>,
+    // Only the first visible active row is retained, in document coordinates.
+    // A LayoutId is valid only for the matching request_layout/prepaint pass.
+    reader: Option<(u64, Pixels)>,
+    reader_layout: Option<LayoutId>,
+    reading_bounds: Option<(Pixels, Pixels)>,
     target: Option<f32>,
     visual: f32,
     from: f32,
@@ -75,6 +81,35 @@ impl Motion {
 pub(super) struct StreamMotion(Rc<RefCell<Motion>>);
 
 impl StreamMotion {
+    pub(super) fn prepend(&self, previous_height: Pixels) {
+        self.0.borrow_mut().prepend_from = Some(previous_height);
+    }
+
+    pub(super) fn prepending(&self) -> bool {
+        self.0.borrow().prepend_from.is_some()
+    }
+
+    pub(super) fn prepend_anchor(&self) -> Option<(u64, Pixels)> {
+        let state = self.0.borrow();
+        state.prepend_from.and(state.reader)
+    }
+
+    pub(super) fn reader_layout(&self, id: u64, layout: LayoutId) {
+        if self.prepend_anchor().is_some_and(|(entry, _)| entry == id) {
+            self.0.borrow_mut().reader_layout = Some(layout);
+        }
+    }
+
+    pub(super) fn observe_reader(&self, id: u64, row: Bounds<Pixels>) {
+        let mut state = self.0.borrow_mut();
+        if let Some((origin, top)) = state.reading_bounds
+            && row.bottom() > top
+        {
+            state.reader = Some((id, row.top() - origin));
+            state.reading_bounds = None;
+        }
+    }
+
     pub(super) fn shift(&self) -> Pixels {
         px(self.0.borrow().displacement)
     }
@@ -184,6 +219,9 @@ impl Element for MotionElement {
         // measurement and scheduling, not GPU/display presentation.
         self.layout_started = content.then(Instant::now);
         let _perf = content.then(|| crate::perf::span("transcript.request_layout"));
+        if content {
+            self.motion.0.borrow_mut().reader_layout = None;
+        }
         let child = self.child.request_layout(window, cx);
         let style = gpui::Style {
             flex_shrink: 0.,
@@ -219,8 +257,29 @@ impl Element for MotionElement {
                 let offset = f32::from(scroll.offset().y);
                 let mut state = self.motion.0.borrow_mut();
                 if !self.follow {
+                    // Badge changes can rewrap prompts *below* the reader. Do
+                    // not include that extra height in the prefix correction.
+                    let previous = state.prepend_from;
+                    let anchor = state.reader.zip(state.reader_layout);
                     *state = Motion::default();
-                    0.
+                    let shift = if let Some(previous) = previous {
+                        // The parent already applied the old offset. Move this
+                        // frame's hitboxes and paint by the identical delta.
+                        let delta = match anchor {
+                            Some(((_, old_top), layout)) => {
+                                window.layout_bounds(layout).top() - bounds.top() - old_top
+                            }
+                            None => bounds.size.height - previous,
+                        };
+                        let y = (offset - f32::from(delta)).clamp(-max, 0.);
+                        scroll.set_offset(point(scroll.offset().x, px(y)));
+                        window.request_animation_frame();
+                        y - offset
+                    } else {
+                        0.
+                    };
+                    state.reading_bounds = Some((bounds.top() + px(shift), scroll.bounds().top()));
+                    shift
                 } else if state.released || (offset + max).abs() > 1. {
                     // Never pull a manually positioned handle toward the tail.
                     *state = Motion {

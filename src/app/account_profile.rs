@@ -2,6 +2,19 @@
 //! never account identity, and refreshing them must not restart a conversation.
 use super::*;
 
+/// This is the Jcode sign-in, independent of any provider or computer login.
+pub(super) fn login_label(account: &Account) -> String {
+    if let Some(origin) = jcode_mobile_core::direct::origin(account) {
+        return format!("Paired computer · {origin}");
+    }
+    let identity = [&account.email, &account.name, &account.given_name]
+        .into_iter().find_map(|value| session_facts::clean(value.as_deref()));
+    match identity {
+        Some(name) => format!("Jcode account · {name}"),
+        None => "Signed in to Jcode".into(),
+    }
+}
+
 pub(super) fn same_account(current: Option<&Account>, expected: &Account) -> bool {
     current.is_some_and(|a| a.api_key == expected.api_key && a.api_base == expected.api_base)
 }
@@ -14,6 +27,7 @@ impl MobileApp {
         #[cfg(target_os = "android")]
         crate::notify::keep_alive(false);
         self.auto_send = None;
+        self.waking_draft = None;
         self.blur_on_render = true;
         self.focus_code = false;
         self.tab_hold = None;
@@ -26,16 +40,19 @@ impl MobileApp {
         self.drawer_drag = 0.;
         self.drawer_drag_last = None;
         self.drawer_finger = false;
+        self.drawer_tab_swipe = None;
+        self.queue_swipe = None;
         self.drawer_pull = None;
         self.drawer_pull_last = None;
         self.pan_origin = None;
-        self.drawer_directory = Default::default();
+        self.drawer_scroll = Default::default();
         self.feel = Default::default();
         self.swipe = Default::default();
         self.map = Default::default();
-        self.expanded_tools.clear();
+        self.expanded_notices.clear();
         self.recent_dirs_asked = None;
         self.delete_step = 0;
+        self.settings_section = None;
         self.delete_error = None;
         self.drawer_search
             .update(cx, |input, cx| input.set_text("", cx));
@@ -43,7 +60,12 @@ impl MobileApp {
             .update(cx, |input, cx| input.set_text("", cx));
         self.git_info = Default::default();
         self.cloud_machine = Default::default();
+        self.github = Default::default();
         self.cancel_voice(cx);
+        #[cfg(any(target_os = "ios", all(test, target_os = "linux")))]
+        {
+            self.voice.last_mic = None;
+        }
         self.clear_attachments();
         if let Some(connection) = self.connection.take() {
             connection.stop();
@@ -54,10 +76,8 @@ impl MobileApp {
             }
         }
         self.tab_order = vec![self.active_tab];
-        self.tab_motion.clear();
-        self.startup_dismissed.clear();
+        self.tab_motion = Default::default();
         self.startup_cloud_seeded = false;
-        self.tab_strip_anchor = None;
         self.composer.update(cx, |input, cx| {
             input.restore_draft(InputDraft::default(), cx)
         });
@@ -124,6 +144,21 @@ impl MobileApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_uses_the_current_profile_without_exposing_credentials() {
+        let mut account = super::super::account_coverage::account();
+        account.email = Some(" alex@example.test ".into());
+        account.name = Some("Alex Parker".into());
+        account.given_name = Some("Alex".into());
+        assert_eq!(login_label(&account), "Jcode account · alex@example.test");
+        account.email = None;
+        assert_eq!(login_label(&account), "Jcode account · Alex Parker");
+        account.name = Some("invalid\nname".into());
+        assert_eq!(login_label(&account), "Jcode account · Alex");
+        account.given_name = None;
+        assert_eq!(login_label(&account), "Signed in to Jcode");
+    }
 
     #[gpui::test]
     fn profile_hydration_updates_names_without_changing_session_or_email(

@@ -1,0 +1,14 @@
+{
+  "before": "build-1797705560",
+  "after": "build-1797709088",
+  "title": "Swipe left to close a tab",
+  "caption": "Swipe in from the edge. Drag Lake map left, then release to close just that tab.",
+  "alt_before": "The entire sidebar moves left with the drag, exposing part of the conversation.",
+  "alt_after": "Only the second row moves. A red Close tab label appears at its right edge.",
+  "fixture": "swipe-tab",
+  "video": "swipe-to-close",
+  "appearance": "light",
+  "draft": "",
+  "crop": [0, 86, 780, 760],
+  "focus": [374, 340, 275, 140]
+}

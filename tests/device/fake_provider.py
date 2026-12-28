@@ -53,6 +53,12 @@ def text_stream(pieces, delay=0.0):
             + [(chunk({"content": p}), delay) for p in pieces] + [(chunk({}, "stop"), 0)])
 
 
+def tool_stream(call_id, name, arguments):
+    call = {"role": "assistant", "tool_calls": [{"index": 0, "id": call_id, "type": "function",
+                                                 "function": {"name": name, "arguments": json.dumps(arguments)}}]}
+    return [(chunk(call), 0), (chunk({}, "tool_calls"), 0)]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -82,6 +88,12 @@ class Handler(BaseHTTPRequestHandler):
         messages = body.get("messages", [])
         last = messages[-1] if messages else {}
         text = json.dumps(last, ensure_ascii=False)
+        if last.get("tool_call_id") == "call_auth_smoke":
+            return sse(self, text_stream(["AUTH_TEST_OK"]))
+        if "JCODE_TOOL_OK" in text and "AUTH_TEST_OK" in text:
+            return sse(self, tool_stream("call_auth_smoke", "bash", {"command": "echo JCODE_TOOL_OK"}))
+        if "AUTH_TEST_OK" in text:
+            return sse(self, text_stream(["AUTH_TEST_OK"]))
         if last.get("role") == "tool":
             return sse(self, text_stream(["Done. " + LONG]))
         if "ASKTOOL" in text:
@@ -90,8 +102,7 @@ class Handler(BaseHTTPRequestHandler):
                                        {"label": "Blue/green with a gradual traffic shift over several hours and automatic rollback", "description": "Safest, but needs double capacity."},
                                        {"label": "Rolling update"},
                                        {"label": "Выкатить сразу на всех пользователей без постепенного переключения"}]}]}
-            call = {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_ask", "type": "function", "function": {"name": "ask", "arguments": json.dumps(args)}}]}
-            return sse(self, [(chunk(call), 0), (chunk({}, "tool_calls"), 0)])
+            return sse(self, tool_stream("call_ask", "ask", args))
         if "SLOWSTREAM" in text:
             return sse(self, text_stream([f"slow {i} " for i in range(120)], 0.25))
         if "LONGREPLY" in text:

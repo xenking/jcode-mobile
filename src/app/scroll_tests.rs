@@ -32,6 +32,7 @@ fn followed_stream_and_thinking_transitions_anchor_in_the_same_layout(cx: &mut T
             app.session.transcript[0].tool_calls = if step % 3 == 1 {
                 vec![jcode_mobile_core::ToolCall {
                     id: "transition-tool".into(), name: "read".into(),
+                    preview: None,
                     input: r#"{"path":"fixture.rs"}"#.into(),
                     output: String::new(), status: ToolStatus::Running,
                 }]
@@ -194,6 +195,7 @@ fn attached_cloud_history_and_footer_stay_inside_phone(cx: &mut TestAppContext) 
         app.session.model_name = Some("gpt-6.1".into());
         app.session.provider_name = Some("anthropic".into());
         app.session.reasoning_effort = Some("medium".into());
+        app.session.auth_method = Some("oauth".into());
         app.session.account_label = Some("a-very-long-account-label@example.test".into());
         app.session.working_dir = Some(format!("/home/cloud/projects/{}", "long-repository-name".repeat(5)));
         app.session.transcript.push(TranscriptEntry {
@@ -212,7 +214,10 @@ fn attached_cloud_history_and_footer_stay_inside_phone(cx: &mut TestAppContext) 
         let metadata = cx.debug_bounds("chat-metadata").unwrap();
         assert!(composer.left() >= px(0.) && composer.right() <= px(width), "composer overflow: {composer:?}");
         assert!(metadata.left() >= composer.left() && metadata.right() <= composer.right());
-        for id in ["pill-model", "pill-effort", "pill-account", "location"] {
+        let repo = cx.debug_bounds("location").unwrap();
+        assert!(repo.left() >= composer.left() && repo.right() <= composer.right());
+        assert!(repo.top() >= composer.top() && repo.bottom() <= cx.debug_bounds("composer-input").unwrap().top());
+        for id in ["pill-runtime", "pill-machine", "pill-model", "pill-effort", "pill-account"] {
             let bounds = cx.debug_bounds(id).unwrap();
             assert!(bounds.left() >= metadata.left() && bounds.right() <= metadata.right(), "{id} clipped at {width}: {bounds:?} in {metadata:?}");
             assert!(bounds.top() >= metadata.top() && bounds.bottom() <= metadata.bottom());
@@ -320,6 +325,7 @@ fn live_tools_release_follow_on_small_upward_scroll(cx: &mut TestAppContext) {
             tool_calls: vec![jcode_mobile_core::ToolCall {
                 id: "live-tool".into(),
                 name: "bash".into(),
+                preview: None,
                 input: r#"{"intent":"Inspect files"}"#.into(),
                 output: String::new(),
                 status: ToolStatus::Running,
@@ -509,7 +515,10 @@ fn session_map_touch_never_pulls_transcript(cx: &mut TestAppContext) {
 #[gpui::test]
 fn scrolled_suggestions_scroll_back_before_pulling(cx: &mut TestAppContext) {
     let (view, cx) = super::navigation_coverage::mount(cx);
+    // Leave at least 60pt of real scroll range even with a one-line footer.
+    cx.simulate_resize(size(px(375.), px(667.)));
     view.update(cx, |app, cx| {
+        app.device = Some((375., 667.));
         app.session.session_list = (0..12).map(|i| serde_json::from_value(serde_json::json!({
             "session_id": format!("session_fixture_{}", 1700000001000u64 + i), "status": "running",
             "title": format!("Fixture {i}"), "working_dir": format!("/dir{i}"),
