@@ -3,9 +3,28 @@ name: Mobile release tooling tests
 on:
   push:
     paths:
+      - 'appstore/metadata.json'
+      - 'scripts/ios-ext.sh'
+      - 'changelog/discord-visuals/**'
+      - 'scripts/discord_*.py'
+      - 'changelog/visuals/**'
+      - 'docs/examples/performance/**'
+      - 'docs/RELEASE_VISUALS.md'
+      - 'docs/TESTFLIGHT.md'
+      - 'scripts/release_visuals/**'
       - 'scripts/cloud-runtime-readiness*.py'
       - 'scripts/asc.py'
       - 'scripts/asc_public_beta.py'
+      - 'scripts/asc_upload.py'
+      - 'scripts/ios-bundle.sh'
+      - 'scripts/testflight_source.py'
+      - 'scripts/testflight_ordinal.py'
+      - 'scripts/test_testflight_ordinal.py'
+      - 'scripts/testflight_watch.py'
+      - 'scripts/testflight_external.py'
+      - 'scripts/install-release-announcer.sh'
+      - 'scripts/systemd/jcode-mobile-discord.*'
+      - 'scripts/systemd/jcode-mobile-external.*'
       - 'scripts/post_discord_release.py'
       - 'scripts/testflight_release.py'
       - 'scripts/test_*release.py'
@@ -13,9 +32,28 @@ on:
       - '.github/workflows/release-tooling-tests.yml'
   pull_request:
     paths:
+      - 'appstore/metadata.json'
+      - 'scripts/ios-ext.sh'
+      - 'changelog/discord-visuals/**'
+      - 'scripts/discord_*.py'
+      - 'changelog/visuals/**'
+      - 'docs/examples/performance/**'
+      - 'docs/RELEASE_VISUALS.md'
+      - 'docs/TESTFLIGHT.md'
+      - 'scripts/release_visuals/**'
       - 'scripts/cloud-runtime-readiness*.py'
       - 'scripts/asc.py'
       - 'scripts/asc_public_beta.py'
+      - 'scripts/asc_upload.py'
+      - 'scripts/ios-bundle.sh'
+      - 'scripts/testflight_source.py'
+      - 'scripts/testflight_ordinal.py'
+      - 'scripts/test_testflight_ordinal.py'
+      - 'scripts/testflight_watch.py'
+      - 'scripts/testflight_external.py'
+      - 'scripts/install-release-announcer.sh'
+      - 'scripts/systemd/jcode-mobile-discord.*'
+      - 'scripts/systemd/jcode-mobile-external.*'
       - 'scripts/post_discord_release.py'
       - 'scripts/testflight_release.py'
       - 'scripts/test_*release.py'
@@ -34,11 +72,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install ASC client dependency
-        run: python3 -m pip install cryptography
+      - name: Validate public Mobile visual recipes without third-party packages
+        run: python3 -S scripts/release_visuals/render.py --validate
+      - name: Check every internal Mobile announcement item has comparisons or an explanation
+        if: hashFiles('changelog/discord-visuals/**') != ''
+        run: python3 -S scripts/discord_visuals.py --validate
+      - name: Install offline test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffprobe -version
+          python3 -m pip install cryptography Pillow
+      - name: Test Mobile visual provenance and capture safeguards offline
+        run: python3 -m unittest discover -s scripts/release_visuals -p 'test_*.py' -v
       - name: Test cloud runtime rollout compatibility gate offline
         run: python3 scripts/cloud-runtime-readiness-test.py
       - name: Test release formatting and delivery safety offline
         run: python3 -m unittest discover -s scripts -p 'test_*release.py' -v
+      - name: Check signed TestFlight source and ordinal routing
+        run: python3 -m unittest discover -s scripts -p 'test_testflight_ordinal.py' -v
+      - name: Check release installer syntax
+        run: bash -n scripts/install-release-announcer.sh
       - name: Test TestFlight notes and distribution integration offline
         run: python3 -m unittest discover -s scripts -p 'test_asc_public_beta.py' -v

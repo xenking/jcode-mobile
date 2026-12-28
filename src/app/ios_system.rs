@@ -5,6 +5,7 @@
 use gpui::{AnyElement, Context, Window, div, prelude::*, px};
 
 use super::MobileApp;
+use crate::ink_border::InkBorder;
 use crate::system;
 use crate::theme::Theme;
 
@@ -31,7 +32,7 @@ impl MobileApp {
             } else {
                 gpui_thinking_orbs::OrbTheme::Dark
             };
-            for orb in [self.activity_orb.clone(), self.status_orb.clone(), self.sidebar_orb.clone()].into_iter()
+            for orb in [self.activity_orb.clone(), self.status_orb.clone()].into_iter()
                 .chain(self.parked.iter().flat_map(|p| [p.preview_activity_orb.clone(), p.preview_status_orb.clone()])) {
                 orb.update(cx, |o, cx| {
                     o.set_reduced_motion(reduce, cx);
@@ -71,7 +72,7 @@ impl MobileApp {
 
     /// iPad/wide: chat with the session list docked on the left. Narrow:
     /// `body` unchanged (the slide-in drawer serves phones).
-    pub(super) fn wrap_wide(&mut self, body: AnyElement, t: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn wrap_wide(&mut self, body: AnyElement, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.screen_width(window) < WIDE_MIN || self.account.is_none() {
             return body;
         }
@@ -83,10 +84,11 @@ impl MobileApp {
             .flex()
             .flex_col()
             .bg(t.background)
-            .border_r_1()
-            .border_color(t.border)
+            .pr(px(1.))
+            .ink_right(t.input_border)
             .child(self.render_quick_actions(t, cx))
-            .child(self.render_session_list(t, cx))
+            .child(self.render_drawer_search(t, cx))
+            .child(self.render_session_list(t, window, cx))
             .child(self.render_account_footer(t, cx));
         div()
             .flex()

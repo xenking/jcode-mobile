@@ -1,9 +1,12 @@
 //! Offline overlay semantic inventory. Raw touch and clipboard use GPUI's test platform only.
 use super::*;
-use crate::app::{SafeArea, init};
+use crate::app::{SafeArea, init, lifecycle_coverage::fixture_account};
 use gpui::{PlatformInput, TestAppContext, TouchEvent, TouchId, VisualTestContext, point, size};
-use jcode_mobile_core::{Role, TranscriptEntry};
+use jcode_mobile_core::{Role, SessionImage, TranscriptEntry, Workspace};
 use std::time::Duration;
+
+#[path = "session_shortcut_tests.rs"]
+pub(in crate::app) mod session_shortcut_tests;
 
 const DRAFT: &str = "Preserve composer 👩🏽‍💻 e\u{301}";
 const ANSWER: &str = "Answer 👩🏽‍💻 e\u{301}\nsecond line";
@@ -75,7 +78,8 @@ fn tap(cx: &mut VisualTestContext, selector: &'static str) {
 fn open_menu(view: &Entity<MobileApp>, cx: &mut VisualTestContext, id: u64) {
     view.update(cx, |app, cx| {
         app.feel.menu = Some(MsgMenu {
-            entry: id,
+            tab: app.active_tab,
+            entry: Some(id),
             at: point(px(160.), px(240.)),
             closing: false,
         });
@@ -94,10 +98,10 @@ fn settle_keyboard(view: &Entity<MobileApp>, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
-fn transcript_menu_has_only_selection_and_fork_actions(cx: &mut TestAppContext) {
+fn transcript_menu_has_selection_fork_and_fresh_session_actions(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
     open_menu(&view, cx, 3);
-    for selector in ["msg-select", "msg-fork"] {
+    for selector in ["msg-select", "msg-fork", "msg-map", "msg-new-repo", "msg-new-home"] {
         assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
     }
     for selector in ["msg-copy", "msg-retry", "msg-share"] {
@@ -110,8 +114,223 @@ fn transcript_menu_has_only_selection_and_fork_actions(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn raw_message_hold_copy_and_cancel_preserve_transcript_and_draft(cx: &mut TestAppContext) {
+fn both_hold_menus_open_workspace_map_without_switching_or_losing_a_draft(cx: &mut TestAppContext) {
     let (view, cx) = setup(cx);
+    view.update(cx, |app, _| app.account = Some(fixture_account()));
+    open_menu(&view, cx, 3);
+    tap(cx, "msg-map");
+    view.update(cx, |app, cx| {
+        assert!(app.map.open() && app.feel.menu.is_none());
+        assert_eq!(app.composer.read(cx).text(), DRAFT);
+        app.map = Default::default();
+        app.new_tab(cx);
+        app.tab_menu = Some(0);
+        cx.notify();
+    });
+    draw(cx);
+    tap(cx, "tm-map");
+    view.update(cx, |app, cx| {
+        assert!(app.tab_menu.is_none() && app.map.open());
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.tab_order, [0, 1]);
+        app.map.show_for_test();
+        cx.notify();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("session-map").is_some());
+    tap(cx, "map-card-0");
+    view.read_with(cx, |app, cx| {
+        assert!(!app.map.open());
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.composer.read(cx).text(), DRAFT);
+    });
+}
+
+#[gpui::test]
+fn message_shortcuts_start_fresh_and_preserve_the_source(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let photo = SessionImage::new("image/jpeg", vec![1, 2, 3]);
+    let source = view.update(cx, |app, _| {
+        app.account = Some(fixture_account());
+        app.prefs.set_default_dir(Some("/saved"));
+        app.session.session_id = Some("original".into());
+        app.session.working_dir = Some("/work/project/src".into());
+        app.session.repo_root = Some("/work/project".into());
+        app.attach.pending.push(photo.clone());
+        app.follow = false;
+        app.active_tab
+    });
+    for (selector, dir) in [("msg-new-repo", Some("/work/project")), ("msg-new-home", None)] {
+        open_menu(&view, cx, 3);
+        tap(cx, selector);
+        view.update(cx, |app, cx| {
+            assert!(app.feel.menu.as_ref().is_none_or(|m| m.closing));
+            assert_ne!(app.active_tab, source);
+            assert_eq!(app.tab_order[1], app.active_tab);
+            assert_eq!(app.session.cloud_workspace(), Workspace::Persistent);
+            assert_eq!(app.session.working_dir.as_deref(), dir);
+            assert_eq!(app.session.requested_home, dir.is_none());
+            assert!(app.session.session_id.is_none() && app.session.transcript.is_empty());
+            assert!(app.follow && app.attach.pending.is_empty());
+            assert_eq!(app.composer.read(cx).text(), "");
+            app.reconnect(cx);
+            let retry = app.new_session_dir(None, app.session.working_dir.clone(), None);
+            assert_eq!(retry.as_deref(), dir);
+            assert!(app.connection.is_none());
+            app.focus_tab(source, cx);
+            assert_eq!(app.session.session_id.as_deref(), Some("original"));
+            assert_eq!(app.session.transcript.len(), 4);
+            assert_eq!(app.composer.read(cx).text(), DRAFT);
+            assert_eq!(app.attach.pending, [photo.clone()]);
+            assert!(!app.follow);
+            assert_eq!(app.new_session_dir(None, None, None).as_deref(), Some("/saved"));
+        });
+    }
+}
+
+#[gpui::test]
+fn tab_shortcuts_use_the_held_workspace_not_the_active_tab(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_resize(size(px(320.), px(568.)));
+    view.update(cx, |app, cx| {
+        app.device = Some((320., 568.));
+        app.account = Some(fixture_account());
+        app.session.session_id = Some("session_exec-source".into());
+        app.session.working_dir = Some("/held/repo/".into());
+        app.map.set_row(0, 1);
+        app.new_tab(cx);
+        app.map.set_row(1, 0);
+        app.session.session_id = Some("other".into());
+        app.session.working_dir = Some("/wrong".into());
+        app.composer.update(cx, |input, cx| input.set_text("Other draft", cx));
+    });
+    for (selector, dir) in [("tm-new-repo", Some("/held/repo")), ("tm-new-home", None)] {
+        view.update(cx, |app, cx| {
+            app.tab_menu = Some(0);
+            cx.notify();
+        });
+        draw(cx);
+        for key in ["tm-open", "tm-fork", "tm-new-repo", "tm-new-home", "tm-close"] {
+            let b = cx.debug_bounds(key).unwrap();
+            assert!(b.size.height >= px(44.) && b.top() >= px(0.) && b.bottom() <= px(568.), "{key}: {b:?}");
+        }
+        tap(cx, selector);
+        view.update(cx, |app, cx| {
+            assert!(app.tab_menu.is_none());
+            assert_eq!(app.tab_order[1], app.active_tab);
+            assert_eq!(app.map.row(app.active_tab), 1);
+            assert_eq!(app.session.cloud_workspace(), Workspace::Execution);
+            assert_eq!(app.session.working_dir.as_deref(), dir);
+            assert_eq!(app.session.requested_home, dir.is_none());
+            assert!(app.session.session_id.is_none() && app.session.transcript.is_empty());
+            assert_eq!(app.composer.read(cx).text(), "");
+            app.focus_tab(1, cx);
+            assert_eq!(app.composer.read(cx).text(), "Other draft");
+            assert_eq!(app.tab_session(0).unwrap().transcript.len(), 4);
+        });
+    }
+    view.update(cx, |app, cx| {
+        app.focus_tab(0, cx);
+        assert_eq!(app.composer.read(cx).text(), DRAFT);
+    });
+}
+
+#[gpui::test]
+fn shortcuts_never_substitute_a_different_machine_or_missing_directory(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    open_menu(&view, cx, 3);
+    tap(cx, "msg-new-home");
+    view.update(cx, |app, _| {
+        assert_eq!(app.tab_order.len(), 1);
+        app.account = Some(fixture_account());
+        app.session.working_dir = Some("relative".into());
+    });
+    open_menu(&view, cx, 3);
+    tap(cx, "msg-new-repo");
+    view.read_with(cx, |app, cx| {
+        assert_eq!(app.tab_order.len(), 1);
+        assert!(app.shortcut_input().unwrap().read(cx).text().is_empty());
+    });
+    tap(cx, "shortcut-confirm");
+    assert!(cx.debug_bounds("shortcut-cancel").is_some());
+    tap(cx, "shortcut-cancel");
+    view.update(cx, |app, cx| {
+        assert_eq!(app.tab_order.len(), 1);
+        app.feel.menu = None;
+        let local = serde_json::from_value(serde_json::json!({
+            "session_id":"computer", "source":"local", "live":true, "host":"laptop", "cwd":"/not-on-cloud"
+        })).unwrap();
+        app.open_local_chat(local, Some("Laptop draft".into()), cx);
+        assert!(app.is_local_chat());
+    });
+    for key in ["tm-new-repo", "tm-new-home", "tm-fork"] {
+        view.update(cx, |app, cx| {
+            app.tab_menu = Some(app.active_tab);
+            cx.notify();
+        });
+        draw(cx);
+        tap(cx, key);
+        view.read_with(cx, |app, cx| {
+            assert!(app.tab_menu.is_none() && app.synced.shortcut_sheet.is_some());
+            if key != "tm-new-home" {
+                assert!(app.shortcut_input().unwrap().read(cx).text().is_empty());
+            }
+        });
+        tap(cx, "shortcut-cancel");
+    }
+    view.read_with(cx, |app, cx| {
+        assert!(app.is_local_chat() && app.connection.is_none());
+        assert!(app.synced.shortcut_sheet.is_none());
+        assert_eq!(app.composer.read(cx).text(), "Laptop draft");
+        assert_eq!(app.tab_order.len(), 2);
+    });
+}
+
+#[gpui::test]
+fn transcript_cloud_alternatives_require_confirmation_and_preserve_the_computer(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let local = view.update(cx, |app, cx| {
+        app.account = Some(fixture_account());
+        app.prefs.set_default_dir(Some("/not-home"));
+        let local = serde_json::from_value(serde_json::json!({
+            "session_id":"computer", "source":"local", "host":"laptop", "cwd":"/not-on-cloud"
+        })).unwrap();
+        app.open_local_chat(local, Some("Keep this".into()), cx);
+        app.session.transcript.push(entry(3, Role::Assistant, ANSWER));
+        app.active_tab
+    });
+    for (key, dir) in [("msg-new-repo", Some("/cloud/project")), ("msg-new-home", None)] {
+        open_menu(&view, cx, 3);
+        tap(cx, key);
+        view.update(cx, |app, cx| {
+            assert_eq!(app.active_tab, local);
+            assert!(app.is_local_chat());
+            if let Some(dir) = dir {
+                app.shortcut_input().unwrap().update(cx, |input, cx| input.set_text(dir, cx));
+            }
+        });
+        tap(cx, "shortcut-confirm");
+        view.update(cx, |app, cx| {
+            assert!(!app.is_local_chat());
+            assert_eq!(app.session.working_dir.as_deref(), dir);
+            assert_eq!(app.session.requested_home, dir.is_none());
+            assert!(app.session.transcript.is_empty());
+            app.focus_tab(local, cx);
+            assert_eq!(app.composer.read(cx).text(), "Keep this");
+        });
+    }
+    open_menu(&view, cx, 3);
+    tap(cx, "msg-fork");
+    tap(cx, "shortcut-confirm");
+    view.read_with(cx, |app, _| {
+        assert!(app.is_local_chat() && app.connection.is_none());
+        assert!(app.synced.shortcut_sheet.is_some());
+        assert_eq!(app.tab_order.len(), 4);
+    });
+    tap(cx, "shortcut-cancel");
+}
+
+fn hold_answer(view: &Entity<MobileApp>, cx: &mut VisualTestContext) -> Point<Pixels> {
     draw(cx);
     let at = view.read_with(cx, |app, _| {
         app.feel
@@ -119,20 +338,111 @@ fn raw_message_hold_copy_and_cancel_preserve_transcript_and_draft(cx: &mut TestA
             .borrow()
             .hits
             .iter()
-            .find(|(target, _)| *target == Target::Message(3))
+            .find(|(target, _)| *target == Target::Transcript(Some(3)))
             .expect("message hit")
             .1
             .center()
     });
+    hold(cx, at);
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.feel.menu.as_ref().unwrap().entry, Some(3))
+    });
+    at
+}
+
+fn hold(cx: &mut VisualTestContext, at: Point<Pixels>) {
     touch(cx, TouchPhase::Started, at);
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(501));
     cx.run_until_parked();
     draw(cx);
     touch(cx, TouchPhase::Ended, at);
-    view.read_with(cx, |app, _| {
-        assert_eq!(app.feel.menu.as_ref().map(|m| m.entry), Some(3))
+}
+
+#[gpui::test]
+fn blank_chat_hold_opens_session_actions_without_selecting_a_message(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |app, _| app.account = Some(fixture_account()));
+    let at = view.read_with(cx, |app, _| {
+        let rec = app.feel.rec.borrow();
+        let area = rec.transcript.unwrap();
+        let at = point(area.center().x, area.bottom() - px(24.));
+        assert!(!rec.hits.iter().any(|(_, b)| b.contains(&at)));
+        at
     });
+    hold(cx, at);
+    assert!(cx.debug_bounds("msg-select").is_none());
+    for key in ["msg-new-repo", "msg-new-home", "msg-fork", "msg-doom-scroll", "msg-map"] {
+        let b = cx.debug_bounds(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(b.size.height >= px(44.) && b.top() >= px(0.) && b.bottom() <= px(844.));
+    }
+    tap(cx, "msg-map");
+    view.update(cx, |app, cx| {
+        assert!(app.map.open());
+        assert_eq!(app.composer.read(cx).text(), DRAFT);
+        app.map = Default::default();
+        app.new_tab(cx);
+    });
+    draw(cx);
+    let blank = view.read_with(cx, |app, _| {
+        assert!(app.session.transcript.is_empty());
+        app.feel.rec.borrow().transcript.unwrap().center()
+    });
+    hold(cx, blank);
+    assert!(cx.debug_bounds("msg-select").is_none());
+    tap(cx, "msg-close");
+    view.read_with(cx, |app, cx| {
+        assert_eq!(app.tab_order, [0]);
+        assert_eq!(app.composer.read(cx).text(), DRAFT);
+    });
+}
+
+#[gpui::test]
+fn transcript_hold_closes_only_its_tab_and_restores_the_neighbor(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    cx.simulate_resize(size(px(320.), px(568.)));
+    view.update(cx, |app, cx| {
+        app.device = Some((320., 568.));
+        app.account = Some(fixture_account());
+        app.new_tab(cx);
+        app.session.transcript.push(entry(3, Role::Assistant, ANSWER));
+    });
+    hold_answer(&view, cx);
+    let bounds = cx.debug_bounds("msg-close").expect("Close tab");
+    assert!(bounds.size.height >= px(44.) && bounds.bottom() <= px(568.));
+    tap(cx, "msg-close");
+    view.read_with(cx, |app, cx| {
+        assert!(app.feel.menu.is_none());
+        assert_eq!(app.tab_order, [0]);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.composer.read(cx).text(), DRAFT);
+        assert_eq!(app.session.transcript.len(), 4);
+    });
+    open_menu(&view, cx, 3);
+    assert!(cx.debug_bounds("msg-close").is_none());
+}
+
+#[gpui::test]
+fn stale_transcript_close_cannot_remove_either_tab(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    view.update(cx, |app, cx| {
+        app.account = Some(fixture_account());
+        app.new_tab(cx);
+        app.focus_tab(0, cx);
+    });
+    open_menu(&view, cx, 3);
+    view.update(cx, |app, cx| app.focus_tab(1, cx));
+    tap(cx, "msg-close");
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.active_tab, 1);
+        assert_eq!(app.tab_order, [0, 1]);
+    });
+}
+
+#[gpui::test]
+fn raw_message_hold_copy_and_cancel_preserve_transcript_and_draft(cx: &mut TestAppContext) {
+    let (view, cx) = setup(cx);
+    let at = hold_answer(&view, cx);
     tap(cx, "msg-select");
     tap(cx, "selection-copy");
     cx.update(|_, cx| {
@@ -217,18 +527,19 @@ fn unavailable_fork_is_inert_and_eligibility_requires_cloud_session(cx: &mut Tes
         assert_eq!(app.tab_order.len(), 1);
         assert_eq!(app.session.transcript.len(), 4);
         assert_eq!(app.composer.read(cx).text(), DRAFT);
-        assert!(!app.can_fork_message_session());
+        let can_fork = |app: &MobileApp| app.tab_shortcut(app.active_tab, SessionShortcut::Fork).available();
+        assert!(!can_fork(app));
         app.account = Some(jcode_mobile_core::Account {
             given_name: None, name: None,
             api_key: "offline-fixture".into(),
             api_base: "https://offline.invalid".into(), email: None,
         });
         app.session.session_id = Some("source-session".into());
-        assert!(!app.can_fork_message_session(), "offline campaigns never fork");
+        assert!(!can_fork(app), "offline campaigns never fork");
         app.offline = false;
-        assert!(app.can_fork_message_session());
+        assert!(can_fork(app));
         app.session.session_id = None;
-        assert!(!app.can_fork_message_session(), "no server conversation to fork yet");
+        assert!(!can_fork(app), "no server conversation to fork yet");
         app.offline = true;
         cx.notify();
     });
@@ -383,6 +694,6 @@ fn stale_enabled_fork_handler_rechecks_eligibility_before_forking(cx: &mut TestA
         assert_eq!(app.tab_order.len(), 1);
         assert!(app.connection.is_none());
         assert_eq!(app.composer.read(cx).text(), DRAFT);
-        assert!(app.feel.menu.as_ref().unwrap().closing);
+        assert!(app.feel.menu.is_none());
     });
 }

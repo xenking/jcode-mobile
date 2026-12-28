@@ -19,7 +19,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use jcode_mobile_core::session::Alert;
 use std::sync::Mutex;
 
-/// What the notification layer needs the app to do.
+/// Notification and lifecycle signals delivered to the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushEvent {
     /// Fresh APNs token (hex). Register it with the account.
@@ -30,14 +30,15 @@ pub enum PushEvent {
     Reply { session_id: String, text: String },
     /// The app came to the foreground.
     Foreground,
+    /// True only when the OS reports no default path. False clears that hint
+    /// without implying that any particular server is reachable.
+    NetworkUnavailable(bool),
 }
 
 static TX: Mutex<Option<UnboundedSender<PushEvent>>> = Mutex::new(None);
 static PENDING: Mutex<Vec<PushEvent>> = Mutex::new(Vec::new());
 /// Session on screen. Pushes for it are not bannered while foregrounded.
 static VISIBLE: Mutex<Option<String>> = Mutex::new(None);
-/// True once an APNs token is registered, so local fallbacks stand down.
-static REMOTE_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn emit(event: PushEvent) {
     // Keep the receiver-installation lock through queuing. In Rust 2024 an
@@ -49,6 +50,11 @@ fn emit(event: PushEvent) {
         let mut pending = PENDING.lock().unwrap();
         if pending.len() < 32 { pending.push(event); }
     }
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn network_unavailable(unavailable: bool) {
+    emit(PushEvent::NetworkUnavailable(unavailable));
 }
 
 /// Install handlers. Call once from the main thread at startup.
@@ -66,12 +72,79 @@ pub fn set_visible_session(id: Option<String>) {
     *VISIBLE.lock().unwrap() = id;
 }
 
-pub fn mark_remote_live() {
-    REMOTE_LIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+/// Registration order matters: iOS banners expose only the first two actions.
+/// The desktop preview uses these same lists and text input placeholders.
+#[cfg(any(test, not(target_os = "android")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppleAction {
+    Reply,
+    Answer,
+    Continue,
+    Open,
 }
 
-fn remote_live() -> bool {
-    REMOTE_LIVE.load(std::sync::atomic::Ordering::Relaxed)
+#[cfg(any(test, not(target_os = "android")))]
+impl AppleAction {
+    pub(crate) const TURN: &'static [Self] = &[Self::Reply, Self::Continue, Self::Open];
+    pub(crate) const INPUT: &'static [Self] = &[Self::Answer, Self::Open];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Reply => "Reply",
+            Self::Answer => "Answer",
+            Self::Continue => "Continue",
+            Self::Open => "Open",
+        }
+    }
+
+    pub(crate) fn placeholder(self) -> Option<&'static str> {
+        match self {
+            Self::Reply => Some("Message jcode"),
+            Self::Answer => Some("Your answer"),
+            Self::Continue | Self::Open => None,
+        }
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    fn identifier_and_symbol(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Reply => ("REPLY", "arrowshape.turn.up.left"),
+            Self::Answer => ("REPLY", "text.bubble"),
+            Self::Continue => ("CONTINUE", "arrow.forward"),
+            Self::Open => ("OPEN", "arrow.up.right.square"),
+        }
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn apple_header(alert: &Alert) -> (String, Option<String>) {
+    use jcode_core::notification;
+    let turn = alert.turn.as_ref();
+    let title = notification::title(&alert.title, turn.and_then(|t| t.elapsed_secs));
+    let subtitle = turn.and_then(|t| {
+        // Preserve the original context when the session has no usable name
+        // (including emoji-only titles) or the turn started before we joined.
+        if t.elapsed_secs.is_none()
+            || title.eq_ignore_ascii_case(&notification::title("", t.elapsed_secs))
+        {
+            let prompt =
+                jcode_mobile_core::session::user_prompt_text(&t.prompt).unwrap_or_default();
+            return notification::subtitle(t.todos, prompt);
+        }
+        let status = if alert.body.starts_with("Error:") {
+            "Failed"
+        } else {
+            "Finished"
+        };
+        Some(match t.todos {
+            Some((done, total)) if total > 0 => {
+                let unit = if total == 1 { "task" } else { "tasks" };
+                format!("{status} · {}/{total} {unit}", done.min(total))
+            }
+            _ => status.to_owned(),
+        })
+    });
+    (title, subtitle)
 }
 
 /// APNs environment for this build's entitlement.
@@ -87,7 +160,7 @@ pub const BUNDLE_ID: &str = "sh.jcode.mobile.rust";
 
 #[cfg(target_os = "ios")]
 mod imp {
-    use super::{Alert, PushEvent, emit};
+    use super::{Alert, AppleAction, PushEvent, emit};
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
@@ -96,9 +169,10 @@ mod imp {
     use objc2_ui_kit::{UIApplication, UIApplicationDidBecomeActiveNotification, UIApplicationState};
     use objc2_user_notifications::{
         UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction,
-        UNNotificationActionOptions, UNNotificationCategory, UNNotificationCategoryOptions,
-        UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
-        UNNotificationSound, UNTextInputNotificationResponse, UNUserNotificationCenter,
+        UNNotificationActionIcon, UNNotificationActionOptions, UNNotificationCategory,
+        UNNotificationCategoryOptions, UNNotificationPresentationOptions, UNNotificationRequest,
+        UNNotificationResponse, UNNotificationSound, UNTextInputNotificationAction,
+        UNTextInputNotificationResponse, UNUserNotificationCenter,
         UNUserNotificationCenterDelegate,
     };
     use std::cell::{Cell, RefCell};
@@ -176,32 +250,38 @@ mod imp {
         (!s.is_empty()).then_some(s)
     }
 
-    fn action(id: &str, title: &str, options: UNNotificationActionOptions) -> Retained<UNNotificationAction> {
-        UNNotificationAction::actionWithIdentifier_title_options(
-            &NSString::from_str(id),
-            &NSString::from_str(title),
-            options,
-        )
-    }
-
-    fn reply(button: &str) -> Retained<UNNotificationAction> {
-        objc2_user_notifications::UNTextInputNotificationAction::actionWithIdentifier_title_options_textInputButtonTitle_textInputPlaceholder(
-            &NSString::from_str("REPLY"),
-            &NSString::from_str(button),
-            UNNotificationActionOptions::empty(),
-            &NSString::from_str("Send"),
-            &NSString::from_str("Message jcode"),
-        )
-        .into_super()
-    }
-
-    fn category(id: &str, reply_title: &str, quick_continue: bool) -> Retained<UNNotificationCategory> {
-        let mut list = vec![reply(reply_title)];
-        if quick_continue {
-            // One tap from the lock screen: carry on without opening the app.
-            list.push(action("CONTINUE", "Continue", UNNotificationActionOptions::empty()));
+    fn action(kind: AppleAction) -> Retained<UNNotificationAction> {
+        let (id, symbol) = kind.identifier_and_symbol();
+        let id = NSString::from_str(id);
+        let title = NSString::from_str(kind.title());
+        let icon = UNNotificationActionIcon::iconWithSystemImageName(&NSString::from_str(symbol));
+        if let Some(placeholder) = kind.placeholder() {
+            return UNTextInputNotificationAction::actionWithIdentifier_title_options_icon_textInputButtonTitle_textInputPlaceholder(
+                &id,
+                &title,
+                UNNotificationActionOptions::empty(),
+                Some(&icon),
+                &NSString::from_str("Send"),
+                &NSString::from_str(placeholder),
+            )
+            .into_super();
         }
-        list.push(action("OPEN", "Open", UNNotificationActionOptions::Foreground));
+        let options = if kind == AppleAction::Open {
+            UNNotificationActionOptions::Foreground
+        } else {
+            // Continue sends the preset reply without opening the app.
+            UNNotificationActionOptions::empty()
+        };
+        UNNotificationAction::actionWithIdentifier_title_options_icon(
+            &id,
+            &title,
+            options,
+            Some(&icon),
+        )
+    }
+
+    fn category(id: &str, kinds: &[AppleAction]) -> Retained<UNNotificationCategory> {
+        let list: Vec<_> = kinds.iter().copied().map(action).collect();
         let actions = NSArray::from_retained_slice(&list);
         UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
             &NSString::from_str(id),
@@ -213,18 +293,22 @@ mod imp {
 
     pub fn install() {
         let Some(mtm) = MainThreadMarker::new() else { return };
+        if UIApplication::sharedApplication(mtm).applicationState() != UIApplicationState::Background {
+            crate::ios_ext::monitor_network(true);
+        }
         let center = UNUserNotificationCenter::currentNotificationCenter();
         let delegate: Retained<PushDelegate> = unsafe { msg_send![PushDelegate::alloc(), init] };
         center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         DELEGATE.with(|d| *d.borrow_mut() = Some(delegate));
         center.setNotificationCategories(&NSSet::from_retained_slice(&[
-            category("JCODE_TURN", "Reply", true),
-            category("JCODE_INPUT", "Answer", false),
+            category("JCODE_TURN", AppleAction::TURN),
+            category("JCODE_INPUT", AppleAction::INPUT),
         ]));
 
         // Foregrounding resets the badge and lets the app refresh state.
         let block = RcBlock::new(|_n: std::ptr::NonNull<objc2_foundation::NSNotification>| {
             jcode_mobile_core::timing::event("ios foreground", "");
+            crate::ios_ext::monitor_network(true);
             emit(PushEvent::Foreground);
         });
         let token = unsafe {
@@ -238,11 +322,12 @@ mod imp {
         KEEP.with(|k| k.borrow_mut().push(unsafe { Retained::cast_unchecked(token) }));
 
         // Observe lifecycle signals only. Never inspect notification userInfo.
-        for (notification, label) in [
-            ("UIApplicationDidEnterBackgroundNotification", "ios background"),
-            ("UIApplicationDidReceiveMemoryWarningNotification", "ios memory warning"),
+        for (notification, label, stop_monitor) in [
+            ("UIApplicationDidEnterBackgroundNotification", "ios background", true),
+            ("UIApplicationDidReceiveMemoryWarningNotification", "ios memory warning", false),
         ] {
             let block = RcBlock::new(move |_n: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+                if stop_monitor { crate::ios_ext::monitor_network(false); }
                 jcode_mobile_core::timing::event(label, "");
             });
             let token = unsafe {
@@ -260,14 +345,13 @@ mod imp {
             use gpui_platform::ios::RemoteNotificationEvent as E;
             match event {
                 E::Token(raw) => {
-                    super::mark_remote_live();
+                    Alert::mark_remote_live();
                     emit(PushEvent::Token(jcode_mobile_core::cloud::push_token_hex(&raw)));
                 }
                 E::RegistrationFailed(e) => log::warn!("push: APNs registration failed: {e}"),
                 E::Received { .. } => {}
             }
         });
-        let _ = mtm;
     }
 
     pub fn request_permission() {
@@ -295,11 +379,15 @@ mod imp {
     }
 
     pub fn post(alert: &Alert) {
-        if in_foreground() || super::remote_live() {
+        if in_foreground() || Alert::remote_live() {
             return; // in-app UI shows it, or APNs delivers it
         }
+        let (title, subtitle) = super::apple_header(alert);
         let content = UNMutableNotificationContent::new();
-        content.setTitle(&NSString::from_str(&alert.title));
+        content.setTitle(&NSString::from_str(&title));
+        if let Some(subtitle) = subtitle {
+            content.setSubtitle(&NSString::from_str(&subtitle));
+        }
         content.setBody(&NSString::from_str(&alert.body));
         content.setSound(Some(&UNNotificationSound::defaultSound()));
         content.setCategoryIdentifier(&NSString::from_str("JCODE_TURN"));
@@ -359,7 +447,6 @@ pub(crate) fn android_reply(session_id: String, text: String) {
 mod imp {
     pub fn install() {
         log::warn!("Android remote push is unavailable: server registration supports APNs only, not FCM");
-        let _ = crate::android_services::call_bool("notificationPermission", "");
     }
     pub fn clear_badge() { let _ = crate::android_services::call_bool("clearNotifications", ""); }
     pub fn request_permission() { let _ = crate::android_services::call_bool("notificationPermission", ""); }
@@ -386,3 +473,110 @@ mod imp {
 }
 
 pub use imp::{clear_badge, keep_alive, post, request_permission};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jcode_mobile_core::session::AlertTurn;
+
+    #[test]
+    fn apple_actions_keep_category_order_and_identifiers() {
+        let registered = |actions: &[AppleAction]| {
+            actions
+                .iter()
+                .map(|action| {
+                    let (id, symbol) = action.identifier_and_symbol();
+                    (id, action.title(), symbol, action.placeholder())
+                })
+                .collect::<Vec<_>>()
+        };
+        let open = ("OPEN", "Open", "arrow.up.right.square", None);
+        assert_eq!(
+            registered(AppleAction::TURN),
+            [
+                (
+                    "REPLY",
+                    "Reply",
+                    "arrowshape.turn.up.left",
+                    Some("Message jcode")
+                ),
+                ("CONTINUE", "Continue", "arrow.forward", None),
+                open,
+            ]
+        );
+        assert_eq!(
+            registered(AppleAction::INPUT),
+            [
+                ("REPLY", "Answer", "text.bubble", Some("Your answer")),
+                open,
+            ]
+        );
+    }
+
+    #[test]
+    fn apple_fallback_renders_turn_metadata_without_changing_the_original_alert() {
+        let mut alert = Alert {
+            title: "✅ Fix login".into(),
+            body: "The reply".into(),
+            session_id: Some("s".into()),
+            turn: Some(AlertTurn {
+                elapsed_secs: Some(252),
+                todos: Some((3, 4)),
+                prompt: "Retry\n the login".into(),
+            }),
+        };
+        assert_eq!(
+            apple_header(&alert),
+            (
+                "Fix login · 4m 12s".into(),
+                Some("Finished · 3/4 tasks".into())
+            )
+        );
+        assert_eq!(alert.title, "✅ Fix login");
+        assert_eq!(alert.body, "The reply");
+        alert.body = "Error: signing failed".into();
+        assert_eq!(
+            apple_header(&alert).1.as_deref(),
+            Some("Failed · 3/4 tasks")
+        );
+        alert.turn.as_mut().unwrap().todos = Some((2, 1));
+        assert_eq!(apple_header(&alert).1.as_deref(), Some("Failed · 1/1 task"));
+        alert.turn.as_mut().unwrap().todos = None;
+        assert_eq!(apple_header(&alert).1.as_deref(), Some("Failed"));
+        alert.body = "Handled Error: signing failed".into();
+        assert_eq!(apple_header(&alert).1.as_deref(), Some("Finished"));
+    }
+
+    #[test]
+    fn apple_fallback_keeps_context_for_unnamed_or_untimed_turns_but_not_wakes() {
+        let mut alert = Alert {
+            title: "jcode".into(),
+            body: "The reply".into(),
+            session_id: None,
+            turn: Some(AlertTurn {
+                elapsed_secs: Some(12),
+                todos: Some((3, 4)),
+                prompt: "Retry\n the login".into(),
+            }),
+        };
+        for name in ["jcode", "", "✅"] {
+            alert.title = name.into();
+            assert_eq!(
+                apple_header(&alert),
+                ("jcode · 12s".into(), Some("3/4 Retry the login".into()))
+            );
+        }
+        alert.title = "Fix login".into();
+        alert.turn = Some(AlertTurn {
+            elapsed_secs: None,
+            todos: Some((3, 4)),
+            prompt: "DM from fox: internal".into(),
+        });
+        assert_eq!(
+            apple_header(&alert),
+            ("Fix login".into(), Some("3/4".into()))
+        );
+        alert.turn = None;
+        assert_eq!(apple_header(&alert), ("Fix login".into(), None));
+    }
+}

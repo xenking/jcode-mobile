@@ -1,0 +1,387 @@
+{
+  "build-1797676526": {
+    "ipa_sha256": "8ff7ddf3a322e0e1f2462fb8414beda37a66665318e4e967209d9e7fd498c930",
+    "revision": "d10e174b306108c6f269d26422806f05238a016e",
+    "jcode_revision": "272b0b4bbad0f9765919979440532b9c90a93eb4",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "763abd9e85bef1ba020c17d87c9527ba27883b11e949385997c97b57652cc181"
+  },
+  "build-1797705560": {
+    "ipa_sha256": "982d85e4344edde2df7e587c1e7c659cb4f5f11412e2a65f067361bddd1a1511",
+    "revision": "db3d4d40a30eab748aac09063ffa2cb928a7161b",
+    "jcode_revision": "272b0b4bbad0f9765919979440532b9c90a93eb4",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "763abd9e85bef1ba020c17d87c9527ba27883b11e949385997c97b57652cc181"
+  },
+  "build-1797709088": {
+    "ipa_sha256": "f4da99dd9dab1f52a70e9f15b3a55ed37657efd908b47eea193580b43b9b7fc8",
+    "revision": "d063d8e8400da4263d929b432042e3866315767e",
+    "jcode_revision": "272b0b4bbad0f9765919979440532b9c90a93eb4",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "763abd9e85bef1ba020c17d87c9527ba27883b11e949385997c97b57652cc181"
+  },
+  "build-1797709440": {
+    "ipa_sha256": "7267e6a44cf8f244640fea5f143be41aef9644ebb80010fed8821919cfd445fe",
+    "revision": "b47a1e64c3c5171ab8412db515c037869e89d723",
+    "jcode_revision": "432e47be38b645ffeebda89d66b9e3cbd2d7f017",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "419c82779f01c85e54864cff75c5d61168e5907dd506cfec39eb7cd462f0bcd8"
+  },
+  "build-1797770610": {
+    "ipa_sha256": "8cc3ee9ab7f657ec8945f3f6bdbe8320c1e144223c6e95494adb3afe79a559aa",
+    "revision": "f36ce2de9aaa28a68694fb4c4f2db125ae019b99",
+    "jcode_revision": "432e47be38b645ffeebda89d66b9e3cbd2d7f017",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "419c82779f01c85e54864cff75c5d61168e5907dd506cfec39eb7cd462f0bcd8"
+  },
+  "build-1797771830": {
+    "ipa_sha256": "cbd04e36c7a249e7fb73310193afd875e72b8baac575d5f2bb7d80e553bfc086",
+    "revision": "e27d008a112c0e1ae88e31c9a67b8af4f9e35cb6",
+    "jcode_revision": "432e47be38b645ffeebda89d66b9e3cbd2d7f017",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "419c82779f01c85e54864cff75c5d61168e5907dd506cfec39eb7cd462f0bcd8"
+  },
+  "build-1797773356": {
+    "ipa_sha256": "887a69864c6ca9eb9a98ac54d6b908ba4e311668aece98221d41253be5fea574",
+    "revision": "400a044b1491b8512863cb7d61d100f4efbf1169",
+    "jcode_revision": "432e47be38b645ffeebda89d66b9e3cbd2d7f017",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "419c82779f01c85e54864cff75c5d61168e5907dd506cfec39eb7cd462f0bcd8"
+  },
+  "build-1797773706": {
+    "ipa_sha256": "d52f0eaaa121bc75da8abdef7dc56a0867a513ed8298d9f7931c45d8753ce926",
+    "revision": "af3a5e861197c9284160f8cef5f049d6026a2e63",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "419c82779f01c85e54864cff75c5d61168e5907dd506cfec39eb7cd462f0bcd8"
+  },
+  "build-1797775002": {
+    "ipa_sha256": "adef0bf318a54b90369f63ae30898aff0088b79a955460a9de801c6e61c4326f",
+    "revision": "c84ad12ac05bf73d148a4bcf7d22a199772d383e",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "419c82779f01c85e54864cff75c5d61168e5907dd506cfec39eb7cd462f0bcd8"
+  },
+  "build-1797776622": {
+    "ipa_sha256": "5b154d25f4d18259f0b467c902598c4a02eedabc75369119992a3a8a837ff5dd",
+    "revision": "95a2b82a35fcac01b79d19c154dcf65ec41d7c2a",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "419c82779f01c85e54864cff75c5d61168e5907dd506cfec39eb7cd462f0bcd8"
+  },
+  "build-1797777613": {
+    "ipa_sha256": "6f5c25140930763a6b81c0c177f03ad5d6871d1480294fa688c9fdbc266fb56f",
+    "revision": "c69c67ca82a4e62ac82c622a1ec0eb66a06183fc",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "419c82779f01c85e54864cff75c5d61168e5907dd506cfec39eb7cd462f0bcd8"
+  },
+  "build-1797777906": {
+    "ipa_sha256": "18001f3e145dd7ede1a5c39e65d5cb280204e0668bcf1bc8204e2a238613fbf7",
+    "revision": "245d0649457506a4607a07f1f6fc0bc02fd8b3dd",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797779565": {
+    "ipa_sha256": "d26e1a8f5f56a2542eb6a700a1f8f05ec26ca39e7edc9058e68cc3eb7d462a5d",
+    "revision": "22523f0fef145348ec7322c45284c577188a6021",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797780730": {
+    "ipa_sha256": "e5899eb393d1871b3f2eed1b1cbdc57996772b114e40670095f31dbc2b4327b5",
+    "revision": "b7a5f75c6dbfc78543addb179816548630952f15",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797781236": {
+    "ipa_sha256": "f94b42ce8227513150fadfed5b42f2a1f594b66dff3d28541c9093b4b3c802ad",
+    "revision": "5529c0b95f5f6ba6d981bbe88f91950d04a36a3a",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797781439": {
+    "ipa_sha256": "a12bf8be80029c2c0f3aeedf803434f2045917a805815ca7e6beb52a2f563667",
+    "revision": "5bbef1660659adc9ea42447e52b1d057a41eef01",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797790014": {
+    "ipa_sha256": "21eb63f5989fe1a30a5551101195c959eb771a7375b96b58cc37fa82f0e96c58",
+    "revision": "1d4b26a83a1d4ae7fb5890369320cb1954974c50",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797791127": {
+    "ipa_sha256": "52a7d98feb93318a6d8d113de6e867ada58800cf61047eba047aac0277633bff",
+    "revision": "963d125d51ec462a2488b536e1f6fe0acd528709",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797793948": {
+    "ipa_sha256": "bbc969c672e519b6bded3efc130e23cb8445ccefe40a247392eb06055d3bdfe7",
+    "revision": "36e93bda933a981c71c7dafa9b43484df2623d5b",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797794884": {
+    "ipa_sha256": "f9209cc25cd92a72c7398f3da6ef7e954e47f37f563d56ed8788e2ff5043a387",
+    "revision": "739fe5c016a56472462206ba0e58a3a10d6284ee",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797795346": {
+    "ipa_sha256": "67c1e22090c3419f8a28a76680d47ad38f8f49c44dcfb4a6dfbba4382d131553",
+    "revision": "69d1251cdbe8bb141ac7f62063c0ced3bf9985c0",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797797346": {
+    "ipa_sha256": "c37c3a0bc51fadf8e3506dd9e12c9bd19e400a374b0a2fc093b19d1846459c39",
+    "revision": "0c6287281295bdd7c30cdd629286fa823ec09b6e",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797798602": {
+    "ipa_sha256": "6d45a1f12439eceb56edc05e06836018c6093947e882501533574bab640b0799",
+    "revision": "0472e9e71b788dbccabff124474803b286c3c9a2",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797799506": {
+    "ipa_sha256": "1008dd34c2303e62f03fe2c287b0f54599f5db1a17ab230b3ab449c1773292ac",
+    "revision": "c01610a84ef2aab476271d512612ea4263827f73",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797800384": {
+    "ipa_sha256": "5960daf0708d9baafcee1f5bd5913fd20204f83cbe9622b5ebc85d359c24490a",
+    "revision": "e1ab0d0bd8c158f0cd80598ada7081c8f8fdeae9",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797801288": {
+    "ipa_sha256": "4d1460d7c7960bef572c2a337d57a928faa9895c06ebc54df518428a7154fe99",
+    "revision": "0978b7cbfbf8149d41d2a63d9af4c19e663bc5e6",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797803009": {
+    "ipa_sha256": "5e579787d8206cc6d0e4a4352f1c81e5598a3205df3f99f02eaecae2049f6500",
+    "revision": "3aac30e96855c9d43936c852fe8c3af08cfeab1e",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797838234": {
+    "ipa_sha256": "aef32866924d5975d2835701cc7c038144a239a8a0cfe26aafb12e2a898583b8",
+    "revision": "f5bef11a16457fbb5f22f0b4db3015e4a1b174d3",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797839375": {
+    "ipa_sha256": "5e57a8641c790de396446980b66f518bf582aed5159ea4202cbb35aa711411ea",
+    "revision": "ecce68008c9febaa36e0f5ae9173f4e5e13c58d7",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398"
+  },
+  "build-1797840411": {
+    "ipa_sha256": "bbb63a3608cb0e892c36de159b0250f5e40f62c04165155375f7f3c80e3ea0c8",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398",
+    "revision": "0ce820e8ce2635ead9740cd8534895249d51a888"
+  },
+  "build-1797842895": {
+    "ipa_sha256": "285a9026fe72f9c0cbdf98f68470f92f8824ff38f38d6e612b19487af9a5bc84",
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398",
+    "revision": "71e527c3a9eafad9107fc32c128a03982ce2078f"
+  },
+  "build-1797843729": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "32d8c7f284d929c20c95787e98261a9e5235a392aa3ec67505dd0d4b0cc1ad66",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398",
+    "revision": "df5e3a9a72e2b61e8ebc008eae8e7aedbfb5187a"
+  },
+  "build-1797845168": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "d851002ad387faed2e01f59277fec678945616b92d0c5e7b8e6bb2633f3d8421",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398",
+    "revision": "4528132ffc35ad900a394b3d7b6d5ff42f38850e"
+  },
+  "build-1797875561": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "a1318454cb7dd16e7e47734a16d17273b3d41d54940fa5ecce9c310cb08756e2",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "lock_sha256": "473a83b85fd9d55bf31427adc2fbcaa32ac7ef8856687f336cdcf4e4e7794398",
+    "revision": "5a2b9555aa83a66d1008f1baa8d2a354ba02a607"
+  },
+  "build-1797888433": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "37d45258d613be9297aa0fe0ff0fc897f6c7bf29c9d250a2dea3fd622ead57d6",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "lock_sha256": "30621eb9233fec26089fce53c803b1d446fdef6e90c38114d32332a653d9cf13",
+    "revision": "30901494a230cb42c0167b51af8d10569a87cd79"
+  },
+  "build-1797890019": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "6ad55bed98f94b3e8281dd76748793231c6a28df8892a89adfeef3121b79e4b5",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "lock_sha256": "30621eb9233fec26089fce53c803b1d446fdef6e90c38114d32332a653d9cf13",
+    "revision": "e3550e55ab4d790dc7fc01c1fab87bdb28309741"
+  },
+  "build-1798070236": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "05758cd74f7dd9b939a35550abbc0fb3bf8195a5008f2d73785bafedc11eed78",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "lock_sha256": "30621eb9233fec26089fce53c803b1d446fdef6e90c38114d32332a653d9cf13",
+    "revision": "485dbe090ac432037e390563ff91a26b89707db7"
+  },
+  "build-1798073780": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "34b0548cddb48ccca771612dea80500f9d50c7a584bd01ffcb785eaedbc1884f",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "lock_sha256": "30621eb9233fec26089fce53c803b1d446fdef6e90c38114d32332a653d9cf13",
+    "revision": "f557fdfc8ebde7458c8753c19bb56d71d6a74882"
+  },
+  "build-1798074700": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "ad6c8ccdb24c696824ee48abd75e37d081b10a468d09d6423fa1ecd4de0a73c4",
+    "jcode_revision": "82d8f134e5690393aa18b19a3889d1a6fd695277",
+    "lock_sha256": "30621eb9233fec26089fce53c803b1d446fdef6e90c38114d32332a653d9cf13",
+    "revision": "dab256f7e5c40362321b054ed8743ef4e6839398"
+  },
+  "build-1798231787": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "ef010fbbfc48fe4dc3ec971da9a39d705e7b620af0dabd8a2f02ed2ea2d08458",
+    "jcode_revision": "7a816b9ab95f3ebdf838e91b2b3f83a785d69bac",
+    "lock_sha256": "545f46a6b29b17741a5c6a02019656e96b6232b96eac42895b84b51915f11d2b",
+    "revision": "c331004c04988a14c566e913fe3ae5901f937105"
+  },
+  "build-1798247761": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "a71f7e3a1ebd6907cbf71d9f6b95e8c9a840acb58e472ef5a173d87468cf7edc",
+    "jcode_revision": "d73b0dc339db51221c2b007633bcce63cbc05f6b",
+    "lock_sha256": "545f46a6b29b17741a5c6a02019656e96b6232b96eac42895b84b51915f11d2b",
+    "revision": "22b83de525253145832eea229fb75f6313aa237e"
+  },
+  "build-1798248965": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "2774d7c3961e606f797a6fa670a5e96bbb9890b5c46faefe6002b4607efabe82",
+    "jcode_revision": "e82b1c2409696f205c29bb2599b204e5d0bf91d5",
+    "lock_sha256": "545f46a6b29b17741a5c6a02019656e96b6232b96eac42895b84b51915f11d2b",
+    "revision": "dbb5805cfbcccf3d4d7abc27248746cf7417101f"
+  },
+  "build-1798250838": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "d1a6c6cd001a0b749655fab9914824a92fd35364ead12b39786d548b71abfe87",
+    "jcode_revision": "d4618a93b52ebd910fe4981b3228becc01c661d9",
+    "lock_sha256": "545f46a6b29b17741a5c6a02019656e96b6232b96eac42895b84b51915f11d2b",
+    "revision": "2b89520ee789ba8525a723b94f916e8a048a1dcb"
+  },
+  "build-1798251966": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "d98fb7fdb964799c8a1087d51bfd945c63afe07e6be92ae8dc2171c45d19d663",
+    "jcode_revision": "d4618a93b52ebd910fe4981b3228becc01c661d9",
+    "lock_sha256": "545f46a6b29b17741a5c6a02019656e96b6232b96eac42895b84b51915f11d2b",
+    "revision": "1580e0477ab6cf1fe7f65f68e19ebeb9e93190b3"
+  },
+  "build-1798253727": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "505748d67a7b45d14971ab473600813f8ac98ef43a08091b2a29f1d26c28152e",
+    "jcode_revision": "d4618a93b52ebd910fe4981b3228becc01c661d9",
+    "lock_sha256": "545f46a6b29b17741a5c6a02019656e96b6232b96eac42895b84b51915f11d2b",
+    "revision": "15060a704d7000cb2d32fa47c330e933d7d381d8"
+  },
+  "build-1798254534": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "68f30f1821035ea25c05382d3b9787a3db9ea92de3692832a9208221d18c2322",
+    "jcode_revision": "d4618a93b52ebd910fe4981b3228becc01c661d9",
+    "lock_sha256": "545f46a6b29b17741a5c6a02019656e96b6232b96eac42895b84b51915f11d2b",
+    "revision": "52bf6e31a3b1d19a13595b78949a6b83b40c838b"
+  },
+  "build-1798255143": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "846c664ae25b78d2adf87606f5081e383f41802080f964644d1e09f98d4d1b54",
+    "jcode_revision": "d4618a93b52ebd910fe4981b3228becc01c661d9",
+    "lock_sha256": "545f46a6b29b17741a5c6a02019656e96b6232b96eac42895b84b51915f11d2b",
+    "revision": "93f14365c134746e9e617015dea49a66c1a35d21"
+  },
+  "build-1798257148": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "f0392ef576aab47b4856454d100f09b644cd01200f8de2794327ee0f8afd1b02",
+    "jcode_revision": "d4618a93b52ebd910fe4981b3228becc01c661d9",
+    "lock_sha256": "545f46a6b29b17741a5c6a02019656e96b6232b96eac42895b84b51915f11d2b",
+    "revision": "fef84007182ebe4047b941270ecfc269c92cb1ef"
+  },
+  "build-1798306329": {
+    "gpui_revision": "3589779ef865497a475632dd6be232d6bfc1a97c",
+    "ipa_sha256": "e9d23e8a5f26cca8db738582b4338a3ab87f20979e5da9068577f70ac32ed516",
+    "jcode_revision": "d4618a93b52ebd910fe4981b3228becc01c661d9",
+    "lock_sha256": "545f46a6b29b17741a5c6a02019656e96b6232b96eac42895b84b51915f11d2b",
+    "revision": "520f5e4364d81994c0e6cc3999fe1374dfa93313"
+  },
+  "build-1798307199": {
+    "gpui_revision": "4dee1c9cbc541b4011f55d20217728ab7cb4156c",
+    "ipa_sha256": "3e746e3d7a16554cd45255cbe8fa54bfd31e9927032a8ee43a21acfcab2e4df3",
+    "jcode_revision": "d4618a93b52ebd910fe4981b3228becc01c661d9",
+    "lock_sha256": "5c80bad49f46db21a73e55294ff25b20603cf51eebec7cee6915174d79ab7705",
+    "revision": "7096fb7e8bfcfdf001021e5ad8ac08322abfaf70"
+  },
+  "build-1798307858": {
+    "gpui_revision": "4dee1c9cbc541b4011f55d20217728ab7cb4156c",
+    "ipa_sha256": "3644e32d1b1899550566c3b69efadd79a5e8c5487e7c6c18bcec2d648c5a6a3f",
+    "jcode_revision": "d4618a93b52ebd910fe4981b3228becc01c661d9",
+    "lock_sha256": "5c80bad49f46db21a73e55294ff25b20603cf51eebec7cee6915174d79ab7705",
+    "revision": "65ef05f57f5885539b5dde17d04b1287070cce71"
+  },
+  "build-1798309269": {
+    "gpui_revision": "4dee1c9cbc541b4011f55d20217728ab7cb4156c",
+    "ipa_sha256": "4da38c9f51549fdfdec4e996b3f446f21531d6ff0ed07fff7c6961644279c1f6",
+    "jcode_revision": "61be65c94b9a295ecad9054ddd867b22e5d16a1a",
+    "lock_sha256": "5c80bad49f46db21a73e55294ff25b20603cf51eebec7cee6915174d79ab7705",
+    "revision": "a39040491c63357a7c01a0c4f771bf2de20ad49c"
+  },
+  "build-1798309585": {
+    "gpui_revision": "4dee1c9cbc541b4011f55d20217728ab7cb4156c",
+    "ipa_sha256": "5e605b3e9605a0bbb0b194238f1dc6c8e80f7cbebfa83d039e2762cdb26abd9a",
+    "jcode_revision": "61be65c94b9a295ecad9054ddd867b22e5d16a1a",
+    "lock_sha256": "5c80bad49f46db21a73e55294ff25b20603cf51eebec7cee6915174d79ab7705",
+    "revision": "92e6a5a1e9ffa10437e91abdc8df780a8376d9dc"
+  },
+  "build-1798314036": {
+    "gpui_revision": "4dee1c9cbc541b4011f55d20217728ab7cb4156c",
+    "ipa_sha256": "c4370b6e0f8fe174293a5f3a5f78515fa125bc3f3fd1cb56a6ce1ed5152b462a",
+    "jcode_revision": "d4618a93b52ebd910fe4981b3228becc01c661d9",
+    "lock_sha256": "5c80bad49f46db21a73e55294ff25b20603cf51eebec7cee6915174d79ab7705",
+    "revision": "ba9f8dea58a711194a78b1d68e072c543f04543e"
+  },
+  "build-1798314073": {
+    "gpui_revision": "4dee1c9cbc541b4011f55d20217728ab7cb4156c",
+    "ipa_sha256": "f95a467c3002846b88565b0abd54a07e479056a262fa1b452d0b45b1871f5ec7",
+    "jcode_revision": "f0aa2b5abb26f16ff129fe7dd3ebb3b6bf900d67",
+    "lock_sha256": "538daac768f2a4bfd0518a7fca94f980344b3f4a9c4430d949ea25d0825da354",
+    "revision": "41366018d619fe246f2a325ad1852e89050f8999"
+  }
+}

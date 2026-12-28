@@ -1,7 +1,9 @@
 //! Root view: owns the Jcode account, the live Cloud connection, and session
 //! state, and switches between the sign-in, chat and settings screens.
 
-use crate::ink_border::InkBorder;
+use crate::ink_border::{InkBorder, ink_divider};
+use crate::session_scene::glass;
+use jcode_mobile_core::mobile_sync::SessionShortcut;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -9,9 +11,11 @@ use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui::{
     AnyElement, App, Context, Entity, Hsla, ScrollHandle, SharedString, Window, div, prelude::*, px,
 };
+use jcode_mobile_core::provider_block::ProviderBlock;
 use jcode_mobile_core::{
     Account, AccountStore, Config, Connection, ConnectionOutput, ConnectionPhase, LocalIntent,
-    Prefs, PrefsStore, Request, Role, SessionState, ToolStatus, TranscriptEntry, cloud, direct,
+    Prefs, PrefsStore, Request, Role, SessionState, ToolStatus, TranscriptEntry, Workspace, cloud,
+    direct,
 };
 
 use crate::haptics::{self, Haptic};
@@ -22,6 +26,8 @@ mod a11y;
 mod android_debug_probe;
 mod ask_card;
 mod attachments;
+mod inline_html;
+pub(crate) mod private_firefox;
 mod deep_link_glue;
 #[cfg(all(target_os = "android", debug_assertions))]
 mod e2e;
@@ -31,14 +37,21 @@ use a11y::A11yExt as _;
 #[cfg(test)]
 mod account_coverage;
 mod account_profile;
+mod activity_status;
 mod apple_sign_in;
+#[cfg(test)]
+mod citation_tests;
 mod cloud_machine;
 #[cfg(test)]
+mod cloud_recovery_tests;
+#[cfg(test)]
 mod composer_coverage;
+mod connection_feedback;
 #[cfg(test)]
 mod coverage_inventory;
 mod default_dir;
 mod git_info;
+mod github_settings;
 #[cfg(test)]
 mod haptic_tests;
 #[cfg(test)]
@@ -57,24 +70,41 @@ mod keyboard_bridge_coverage;
 mod lifecycle_coverage;
 #[cfg(test)]
 mod local_control_coverage;
+mod map_cloud;
 #[cfg(test)]
 mod modal_ownership_coverage;
 #[cfg(test)]
 mod navigation_coverage;
 mod new_session_overscroll;
+mod niri_layout;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+mod notification_demo;
 #[cfg(test)]
 mod offline_tests;
 #[cfg(test)]
 mod open_latency_tests;
 mod panel_preview;
+mod pinned_prompt;
+#[cfg(test)]
+mod pinned_prompt_tests;
 #[cfg(test)]
 mod performance_tests;
 #[cfg(test)]
 mod preview_geometry_coverage;
+mod privacy;
+mod provider_accounts;
+mod queue_swipe;
 mod recent_dirs;
 #[cfg(test)]
 mod scroll_tests;
 mod session_map;
+mod settings;
+mod session_facts;
+mod composer_context;
+mod composer_environments;
+mod composer_usage;
+mod ring_follow;
+mod wearables;
 mod sidebar;
 mod startup_tabs;
 mod startup_cloud;
@@ -84,11 +114,16 @@ mod simulator_keyboard_tests;
 mod status_coverage;
 mod stream_motion;
 mod stream_presentation;
+mod swipe_preview;
 #[cfg(test)]
 mod streaming_tests;
 #[cfg(test)]
 mod synced_render_tests;
 mod synced_sessions;
+mod tab_metrics;
+mod tab_motion;
+mod todo_completion;
+mod tool_changes;
 mod transcript_layout;
 #[cfg(test)]
 mod transcript_notice_tests;
@@ -121,6 +156,12 @@ enum SignInOutcome {
 pub struct MobileApp {
     /// Test instances never read credentials, connect, or change persistent state.
     offline: bool,
+    /// Device-wide path loss, independent of a particular account or server.
+    phone_offline_since: Option<std::time::SystemTime>,
+    /// A loss and recovery can both happen before a pending handoff finishes.
+    /// Only unsubmitted work uses this guard, never a receipt or a read.
+    phone_path_epoch: u64,
+    connection_advice: Option<connection_feedback::Advice>,
     /// Soft keyboard currently covers the bottom of the screen.
     keyboard_up: bool,
     screen: Screen,
@@ -134,6 +175,9 @@ pub struct MobileApp {
     /// Fixed device size for the desktop preview; None on a real phone.
     pub device: Option<(f32, f32)>,
     store: AccountStore,
+    ai_sharing: Option<PrefsStore>,
+    report_scope: Option<u64>,
+    pending_account: Option<privacy::PendingAccount>,
     account: Option<Account>,
     account_profile_requested: bool,
     connection: Option<Connection>,
@@ -153,10 +197,12 @@ pub struct MobileApp {
     focus_code: bool,
     signing_in: bool,
     auth_generation: u64,
+    ring: ring_follow::RingFollow,
+    wearables: wearables::WearablesLink,
     blur_on_render: bool,
     sign_in_error: Option<String>,
+    settings_section: Option<settings::Section>,
     /// Account deletion: 0 idle, 1 armed (second tap confirms), 2 in flight.
-    gesture_guide_open: bool,
     delete_step: u8,
     delete_error: Option<String>,
     /// Browser (Google) sign-in in flight; set to true to cancel polling.
@@ -167,8 +213,11 @@ pub struct MobileApp {
     voice: voice::VoiceState,
     git_info: git_info::GitState,
     cloud_machine: cloud_machine::MachineState,
+    github: github_settings::State,
     /// Desktop preview's simulated software keyboard state.
     sim_kb: crate::sim_keyboard::SimKeyboard,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    notification_demo: Option<Box<notification_demo::State>>,
     /// Animated bottom inset (keyboard slide), eased toward the target.
     inset_anim: Option<f32>,
     inset_last: std::time::Instant,
@@ -183,20 +232,18 @@ pub struct MobileApp {
     next_tab: u64,
     /// Background tabs, in tab order alongside the active one (see `tab_order`).
     parked: Vec<ParkedTab>,
-    startup_dismissed: std::collections::HashSet<String>,
     startup_cloud_seeded: bool,
     /// Tab ids in display order (includes `active_tab`).
     tab_order: Vec<u64>,
-    /// Animated tab geometry per id, eased toward the desktop layout.
-    tab_motion: std::collections::HashMap<u64, crate::tabs::TabGeometry>,
-    tab_track_width: f32,
-    tab_strip_scroll: ScrollHandle,
-    tab_strip_anchor: Option<(u64, usize, u32)>,
-    last_frame: std::time::Instant,
+    /// Selection motion on the live header only, never on projected panels.
+    tab_motion: crate::tabs::Motion,
     transcript_scroll: ScrollHandle,
+    html: inline_html::Host,
     todos_expanded: bool,
+    todo_scroll: ScrollHandle,
+    expanded_completion: Option<u64>,
     scroll_perf_started: Option<std::time::Instant>,
-    expanded_tools: std::collections::HashSet<String>,
+    expanded_notices: std::collections::HashSet<String>,
     follow: bool,
     stream_presentation: stream_presentation::Presentation,
     stream_motion: stream_motion::StreamMotion,
@@ -221,10 +268,9 @@ pub struct MobileApp {
     dir_input: Entity<TextInput>,
     /// Persisted user preferences, including the default new-session directory.
     prefs: Prefs,
-    /// Settings field editing `prefs.default_dir`.
-    default_dir_input: Entity<TextInput>,
-    /// Horizontal swipe between tabs, like the desktop workspace pull.
+    /// Logical session pager. Review rotates the input and panels together.
     swipe: crate::swipe::Swipe,
+    swipe_reads: swipe_preview::Reads,
     spinner_step: usize,
     /// Armed only while a visible text spinner needs another tick.
     spinner_tick: Option<gpui::Task<()>>,
@@ -235,12 +281,15 @@ pub struct MobileApp {
     disable_transcript_coalescing: bool,
     #[cfg(test)]
     rendered_transcript_rows: usize,
-    /// Desktop's thinking orbs: transcript activity, connection/sign-in status, and working sidebar rows.
+    /// Desktop's thinking orbs: transcript activity and connection/sign-in status.
     activity_orb: Entity<gpui_thinking_orbs::ThinkingOrb>,
     status_orb: Entity<gpui_thinking_orbs::ThinkingOrb>,
-    sidebar_orb: Entity<gpui_thinking_orbs::ThinkingOrb>,
-    /// Dev hook (JCODE_MOBILE_SEND): message sent once connected.
+    /// One-shot notification, deep link or JCODE_MOBILE_SEND request.
     auto_send: Option<String>,
+    auto_send_path: u64,
+    /// Explicit send on a sleeping tab. Keep the editor intact until the same
+    /// session has reattached. Edits or navigation cancel the send, not the draft.
+    waking_draft: Option<(String, String, Vec<u64>)>,
     #[cfg(any(test, all(target_os = "android", debug_assertions)))]
     debug_share_probe: android_debug_probe::Probe,
     attach: attachments::State,
@@ -262,6 +311,8 @@ pub struct MobileApp {
     /// Drawer touch phases seen, and whether a finger is on the drawer now.
     drawer_phased: bool,
     drawer_finger: bool,
+    drawer_tab_swipe: Option<sidebar::TabSwipe>,
+    queue_swipe: Option<queue_swipe::Drag>,
     /// Pull-to-open from the left zone of the chat: rightward travel (px)
     /// and its last event. See `sidebar.rs`.
     drawer_pull: Option<f32>,
@@ -271,16 +322,12 @@ pub struct MobileApp {
     /// Start-screen suggestions list, which scrolls inside the pull area.
     suggestions_scroll: ScrollHandle,
     suggestions_shown: bool,
-    /// Home screen fetched synced computer sessions once.
-    home_synced_asked: bool,
     /// Drawer session search field.
     drawer_search: Entity<TextInput>,
-    drawer_directory: sidebar::DirectorySelection,
+    drawer_scroll: ScrollHandle,
     synced: synced_sessions::State,
-    /// Pinch-out map of every live session (session_map.rs).
+    /// Zoomable overview of the live session windows (session_map.rs).
     map: session_map::State,
-    /// Viewport height the map lays out against (set each frame).
-    map_height: f32,
     transfer_input: Entity<TextInput>,
     /// Settings "Link existing Jcode account" panel (apple_sign_in.rs).
     apple_link: Option<Entity<apple_sign_in::AppleLinkPanel>>,
@@ -288,6 +335,7 @@ pub struct MobileApp {
 
 impl MobileApp {
     pub fn new(safe: SafeArea, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        inline_html::install();
         // The opt-in Android share probe must be offline before reading any
         // persisted account, not merely replace the rendered transcript.
         let offline = cfg!(test)
@@ -371,7 +419,10 @@ impl MobileApp {
         }
         cx.subscribe(&composer, |this, _, ev, cx| match ev {
             TextInputEvent::Submit => this.send_draft(cx),
-            TextInputEvent::Changed => cx.notify(),
+            TextInputEvent::Changed => {
+                this.native_draft_changed(cx);
+                cx.notify();
+            }
             TextInputEvent::PastedImage(image) => this.paste_photo(image.clone(), cx),
         })
         .detach();
@@ -389,8 +440,11 @@ impl MobileApp {
             }
             t
         });
-        cx.subscribe(&drawer_search, |_, _, _, cx| cx.notify())
-            .detach();
+        cx.subscribe(&drawer_search, |this, _, _, cx| {
+            this.drawer_scroll.set_offset(Default::default());
+            cx.notify();
+        })
+        .detach();
         let transfer_input = cx.new(|cx| TextInput::new("What should Jcode do next?", cx));
         cx.subscribe(&transfer_input, |this, _, event, cx| match event {
             TextInputEvent::Submit => this.continue_synced_in_cloud(cx),
@@ -421,28 +475,6 @@ impl MobileApp {
         } else {
             PrefsStore::default_location().load()
         };
-        let default_dir_input = cx.new(|cx| {
-            let mut t = TextInput::new("Home (server default)", cx);
-            t.bare = true;
-            t.config = TextInputConfiguration {
-                input_action: TextInputAction::Done,
-                purpose: TextInputPurpose::Text,
-                ..Default::default()
-            };
-            if let Some(dir) = &prefs.default_dir {
-                t.set_text(dir.clone(), cx);
-            }
-            t
-        });
-        cx.subscribe(&default_dir_input, |this, input, ev, cx| match ev {
-            TextInputEvent::Submit => {
-                let dir = input.read(cx).text().to_string();
-                this.set_default_dir(&dir, cx);
-            }
-            TextInputEvent::Changed | TextInputEvent::PastedImage(_) => cx.notify(),
-        })
-        .detach();
-
         let store = AccountStore::default_location();
         // Dev convenience: JCODE_MOBILE_USE_CLI_ACCOUNT=1 reuses the jcode CLI login.
         let account = (!offline)
@@ -455,10 +487,16 @@ impl MobileApp {
             .flatten();
         let mut app = Self {
             offline,
+            phone_offline_since: None,
+            phone_path_epoch: 0,
+            connection_advice: None,
             screen: Screen::SignIn,
             safe,
             device: None,
             store,
+            ai_sharing: privacy::permission_store(offline),
+            report_scope: None,
+            pending_account: None,
             account: None,
             account_profile_requested: false,
             connection: None,
@@ -474,10 +512,12 @@ impl MobileApp {
             focus_code: false,
             signing_in: false,
             auth_generation: 0,
+            ring: Default::default(),
+            wearables: Default::default(),
             blur_on_render: false,
             // Dev hook: JCODE_MOBILE_ERROR=text shows a sign-in error banner.
             sign_in_error: std::env::var("JCODE_MOBILE_ERROR").ok(),
-            gesture_guide_open: false,
+            settings_section: None,
             delete_step: 0,
             delete_error: None,
             browser_login: None,
@@ -487,6 +527,8 @@ impl MobileApp {
             open_resumes: false,
             first_frame_pending: true,
             sim_kb: Default::default(),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            notification_demo: None,
             inset_anim: None,
             inset_last: std::time::Instant::now(),
             kb_lift: 0.,
@@ -496,21 +538,20 @@ impl MobileApp {
             voice: voice::VoiceState::default(),
             git_info: git_info::GitState::default(),
             cloud_machine: cloud_machine::MachineState::default(),
+            github: Default::default(),
             active_tab: 0,
             next_tab: 1,
             parked: Vec::new(),
-            startup_dismissed: Default::default(),
             startup_cloud_seeded: false,
             tab_order: vec![0],
             tab_motion: Default::default(),
-            tab_track_width: 0.0,
-            tab_strip_scroll: ScrollHandle::new(),
-            tab_strip_anchor: None,
-            last_frame: std::time::Instant::now(),
             transcript_scroll: ScrollHandle::new(),
+            html: inline_html::Host::default(),
             todos_expanded: false,
+            todo_scroll: ScrollHandle::new(),
+            expanded_completion: None,
             scroll_perf_started: None,
-            expanded_tools: Default::default(),
+            expanded_notices: Default::default(),
             follow: true,
             stream_presentation: Default::default(),
             stream_motion: Default::default(),
@@ -528,8 +569,8 @@ impl MobileApp {
             dir_picker: false,
             dir_input,
             prefs,
-            default_dir_input,
             swipe: Default::default(),
+            swipe_reads: Default::default(),
             spinner_step: 0,
             spinner_tick: None,
             transcript_heights: Default::default(),
@@ -541,10 +582,11 @@ impl MobileApp {
             rendered_transcript_rows: 0,
             activity_orb: cx.new(|_| inline_orb()),
             status_orb: cx.new(|_| inline_orb()),
-            sidebar_orb: cx.new(|_| inline_orb().state(gpui_thinking_orbs::OrbState::Working)),
             auto_send: (!offline)
                 .then(|| std::env::var("JCODE_MOBILE_SEND").ok())
                 .flatten(),
+            auto_send_path: 0,
+            waking_draft: None,
             #[cfg(any(test, all(target_os = "android", debug_assertions)))]
             debug_share_probe: Default::default(),
             attach: Default::default(),
@@ -560,23 +602,32 @@ impl MobileApp {
             drawer_drag_last: None,
             drawer_phased: false,
             drawer_finger: false,
+            drawer_tab_swipe: None,
+            queue_swipe: None,
             drawer_pull: None,
             drawer_pull_last: None,
             pan_origin: None,
             suggestions_scroll: ScrollHandle::new(),
             suggestions_shown: false,
-            home_synced_asked: false,
             drawer_search,
-            drawer_directory: Default::default(),
+            drawer_scroll: ScrollHandle::new(),
             synced: Default::default(),
             map: Default::default(),
-            map_height: 844.,
             transfer_input,
             apple_link: None,
         };
         if !offline {
             app.install_push(cx);
+            // Android opens a separate permission activity even for a fixed
+            // denial. Let NativeActivity finish its first GPUI draw before
+            // making it handle pause and focus loss for that activity.
+            #[cfg(target_os = "android")]
+            window.on_next_frame(|_, _| crate::notify::request_permission());
             app.install_deep_links(cx);
+        }
+        // Native picks and clipboard imports are local operations. The preview
+        // needs their completion events too, but fixtures must not share a pump.
+        if !offline || !cfg!(test) {
             app.install_media(cx);
         }
         #[cfg(all(target_os = "android", debug_assertions))]
@@ -610,10 +661,19 @@ impl MobileApp {
             for _ in 1..n {
                 app.new_tab(cx);
             }
-            // Dev hook: JCODE_MOBILE_MAP=1 starts zoomed out, tabs spread over strips.
+            // Seed the desktop fixture before rendering the first focused
+            // frame. Map rendering itself never writes demo content to tabs.
             if std::env::var_os("JCODE_MOBILE_MAP").is_some() {
                 for (i, id) in app.tab_order.clone().into_iter().enumerate() {
                     app.map.set_row(id, i % 3);
+                    let session = if id == app.active_tab {
+                        Some(&mut app.session)
+                    } else {
+                        app.parked.iter_mut().find(|p| p.id == id).map(|p| &mut p.session)
+                    };
+                    if let Some(s) = session.filter(|s| s.transcript.is_empty()) {
+                        session_map::fill_demo(s, i);
+                    }
                 }
                 app.map.set_open(true);
                 app.map.progress = 1.;
@@ -633,6 +693,7 @@ impl MobileApp {
         let todo = |id: &str, input: &str| ToolCall {
             id: id.into(),
             name: "todo".into(),
+            preview: None,
             input: input.into(),
             output: String::new(),
             status: ToolStatus::Succeeded,
@@ -660,7 +721,7 @@ impl MobileApp {
             "Planning the work.",
             vec![todo(
                 "t1",
-                r#"{"plan":{"user_intention":"Bring the TUI pinned todo card to mobile"},"phases":[
+                r#"{"plan":{"user_intention":"Share the pinned todo card","understands_user_intent":"clear"},"phases":[
             {"phase":1,"lanes":[{"lane":"core","items":[{"name":"Read TUI todo card renderer","status":"pending"},{"name":"Use server todo_state","status":"pending"}]}]},
             {"phase":2,"lanes":[{"lane":"ui","owner":"worker","items":[{"name":"Phase and lane sections","status":"pending"},{"name":"Blocker glyphs","status":"pending"}]},{"lane":"git","items":[{"name":"Right-edge pull tab","status":"pending"}]}]},
             {"phase":3,"lanes":[{"lane":"verify","items":[{"name":"Screenshot preview","status":"pending"},{"name":"Ship TestFlight build","status":"pending"}]}]}]}"#,
@@ -694,6 +755,10 @@ impl MobileApp {
     fn invalidate_auth(&mut self) {
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.signing_in = false;
+        if self.pending_account.take().is_some() {
+            self.delete_step = 0;
+            self.delete_error = None;
+        }
         if let Some(cancel) = self.browser_login.take() {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::web_auth::close();
@@ -744,7 +809,7 @@ impl MobileApp {
 
     /// Email step mails a code; code step exchanges it for an account key.
     fn sign_in_step(&mut self, cx: &mut Context<Self>) {
-        if self.offline {
+        if self.offline || self.phone_offline() || self.pending_account.is_some() {
             return;
         }
         if self.signing_in {
@@ -779,7 +844,7 @@ impl MobileApp {
     /// Pair with the owner's own daemon over its HTTPS gateway origin (Tailscale
     /// Serve). The invite is single-use and cleared as soon as it is sent.
     fn direct_pair(&mut self, cx: &mut Context<Self>) {
-        if self.offline || self.signing_in { return; }
+        if self.offline || self.phone_offline() || self.signing_in { return; }
         let origin = self.direct_origin.read(cx).text().trim().to_string();
         let code = self.direct_code.read(cx).text().trim().to_string();
         if origin.is_empty() || code.is_empty() { return; }
@@ -868,7 +933,7 @@ impl MobileApp {
             cx.notify();
             return;
         }
-        if self.offline || self.signing_in {
+        if self.offline || self.phone_offline() || self.signing_in || self.pending_account.is_some() {
             return;
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -928,7 +993,10 @@ impl MobileApp {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let done = this
                     .update(cx, |this, cx| {
-                        if this.account.is_some() || this.signing_in {
+                        if this.account.is_some()
+                            || this.pending_account.is_some()
+                            || this.signing_in
+                        {
                             return true;
                         }
                         if let Some(account) = this.store.load() {
@@ -963,6 +1031,7 @@ impl MobileApp {
     /// Apply a completed authentication result, with effects guarded at their boundary.
     fn adopt_account(&mut self, account: Account, cx: &mut Context<Self>) {
         self.invalidate_auth();
+        self.select_reports(None);
         if self.account.is_some() {
             // A completed login can replace an account without going through
             // sign-out. Never clear the newly persisted credentials here.
@@ -984,6 +1053,24 @@ impl MobileApp {
             c.stop();
         }
         self.session = SessionState::default();
+        // A successful login is not permission to share content. Until the user
+        // chooses, notification replies and deep links see a signed-out app.
+        if !direct::is_direct(&account) && self
+            .ai_sharing
+            .as_ref()
+            .is_some_and(|store| !store.allows_ai_sharing(&account))
+        {
+            self.account = None;
+            self.pending_account = Some(privacy::PendingAccount::new(account));
+            self.screen = Screen::SignIn;
+            cx.notify();
+            return;
+        }
+        self.activate_account(account, cx);
+    }
+
+    fn activate_account(&mut self, account: Account, cx: &mut Context<Self>) {
+        self.select_reports(self.ai_sharing.as_ref().and_then(|s| s.report_scope(&account)));
         if !self.offline
             && let Some(jcode_mobile_core::jcode_sdk::ApiEvent::Sessions { sessions, .. }) =
                 jcode_mobile_core::transcript_cache::load_session_list()
@@ -996,8 +1083,14 @@ impl MobileApp {
         self.transfer_input
             .update(cx, |input, cx| input.set_text("", cx));
         self.register_push(cx);
+        self.ensure_account_profile(cx);
         self.begin_startup_local(cx);
-        self.open_cloud_connection(None, None, None, true, cx);
+        self.sync_ring(false, cx);
+        self.sync_wearables(cx);
+        #[cfg(target_os = "ios")]
+        if !self.offline {
+            cx.background_spawn(async { crate::voice_capture::warm_session() }).detach();
+        }
         self.screen = Screen::Chat;
         cx.notify();
     }
@@ -1005,6 +1098,45 @@ impl MobileApp {
     /// Open a connection for the active tab, resuming `session_id` if given.
     fn start_connection(&mut self, resume: Option<String>, cx: &mut Context<Self>) {
         self.start_connection_in(resume, None, cx);
+    }
+
+    fn execution_session(&self) -> bool {
+        self.directory_workspace() == Workspace::Execution
+    }
+
+    fn directory_workspace(&self) -> Workspace {
+        if self.is_local_chat() { return Workspace::Discover; }
+        self.session.cloud_workspace()
+    }
+
+    fn open_original_machine(&mut self, cx: &mut Context<Self>) {
+        if self.account.is_none() { return; }
+        let original = |s: &SessionState| !self.session_is_local_chat(s)
+            && s.cloud_workspace() == Workspace::Persistent;
+        if !original(&self.session) {
+            if let Some(id) = self.parked.iter().find(|p| original(&p.session)).map(|p| p.id) {
+                self.focus_tab(id, cx);
+            } else {
+                self.new_cloud_tab(Workspace::Persistent, cx);
+            }
+        }
+        self.screen = Screen::Chat;
+        cx.notify();
+    }
+
+    /// A cached VM catalog can be much larger than a new execution home. Its
+    /// size is never a reason to show VM directories on an execution tab.
+    fn cloud_catalog<'a>(&'a self, session: &'a SessionState) -> &'a [jcode_mobile_core::jcode_sdk::SessionInfo] {
+        let workspace = session.cloud_workspace();
+        let unbound = workspace == Workspace::Discover || self.session_is_local_chat(session);
+        std::iter::once(&session.session_list).chain(std::iter::once(&self.session.session_list))
+            .chain(self.parked.iter().map(|p| &p.session.session_list))
+            .filter(|list| {
+                let Some(first) = list.first() else { return false };
+                let owner = Workspace::for_session(&first.session_id);
+                (unbound || owner == workspace) && list.iter().all(|s| Workspace::for_session(&s.session_id) == owner)
+            })
+            .max_by_key(|list| list.len()).map(Vec::as_slice).unwrap_or_default()
     }
 
     fn start_connection_in(
@@ -1023,7 +1155,7 @@ impl MobileApp {
         fork_from: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.open_cloud_connection(resume, working_dir, fork_from, false, cx);
+        self.open_cloud_connection(resume, working_dir, fork_from, false, Workspace::Discover, cx);
     }
 
     fn open_cloud_connection(
@@ -1032,17 +1164,33 @@ impl MobileApp {
         working_dir: Option<String>,
         fork_from: Option<String>,
         startup: bool,
+        workspace: Workspace,
         cx: &mut Context<Self>,
     ) {
         if self.is_local_chat() {
             return;
         }
+        self.claim_cloud_tab();
+        self.waking_draft = None;
+        let workspace = fork_from.as_deref().or(resume.as_deref())
+            .map(Workspace::for_session).unwrap_or(workspace);
+        self.session.requested_workspace = workspace;
+        // Do this before resolving the saved default: + still shows the home
+        // suggestions, but picking a folder commits this editor to a chat.
+        if !startup && resume.is_none() && fork_from.is_none() && working_dir.is_some() {
+            self.session.selected_repo = session_facts::repo(working_dir.as_deref());
+        }
         // Reserve the requested identity before asynchronous discovery or a
         // second navigation can open a duplicate of the in-flight resume.
         if self.session.session_id.is_none() && resume.is_some() {
             self.session.session_id.clone_from(&resume);
+            self.remember_active_tab();
         }
-        self.cancel_voice(cx);
+        // Discovery can complete while the user is already dictating into
+        // this very tab. A startup fallback is not a manual target change.
+        if !startup {
+            self.cancel_voice(cx);
+        }
         if self.offline {
             return;
         }
@@ -1050,14 +1198,29 @@ impl MobileApp {
         let Some(account) = self.account.clone() else {
             return;
         };
+        let explicit = working_dir.is_some();
         let working_dir =
             self.new_session_dir(resume.as_deref(), working_dir, fork_from.as_deref());
-        if !startup && working_dir.is_some() && self.session.working_dir.is_none() {
+        if !startup && explicit && self.session.working_dir.is_none() {
             // Show the location label before the server confirms it.
             self.session.working_dir = working_dir.clone();
         }
         let mut config = Config::cloud(account);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        { config.direct_video_sheet = Some(crate::media::video_sheet); }
+        config.workspace = workspace;
+        if !startup && resume.is_none() && fork_from.is_none() && workspace != Workspace::Persistent {
+            config.prepared = self.synced.next_cloud.take();
+        }
+        if !explicit && working_dir.is_some() && self.cloud_account().is_some() {
+            config.directory_workspace = Some(if self.prefs.default_dir_execution {
+                Workspace::Execution
+            } else { Workspace::Persistent });
+        }
         config.restore_recent_on_startup = startup;
+        if startup {
+            config.startup_tabs = self.synced.layout.history.clone();
+        }
         config.working_dir = working_dir;
         config.fork_from = fork_from;
         config.max_reconnect_attempts = Some(6);
@@ -1067,6 +1230,8 @@ impl MobileApp {
             let _ = tx.unbounded_send(o);
         });
         self.connection = Some(conn);
+        // Do not flash the default Disconnected state before the pump runs.
+        self.session.apply(ConnectionOutput::Phase(ConnectionPhase::Connecting));
         self.open_started = Some(std::time::Instant::now());
         self.open_resumes = resumes;
         self.stream_motion.reset();
@@ -1078,6 +1243,7 @@ impl MobileApp {
     /// Retries and terminal failures also cannot retain an initial-open epoch.
     fn retire_open_latency_for(&mut self, output: &ConnectionOutput) {
         let retire = match output {
+            ConnectionOutput::HistoryUnavailable => true,
             ConnectionOutput::Event(jcode_mobile_core::ApiEvent::History { messages, .. }) => {
                 messages.is_empty()
             }
@@ -1104,7 +1270,42 @@ impl MobileApp {
         self.open_started.take().map(|opened| opened.elapsed())
     }
 
+    fn can_review_cloud_account(&self) -> bool {
+        !self.is_local_chat()
+            && self.session.phase == ConnectionPhase::Connected
+            && self.session.routes.iter().any(|r| r.available)
+            && self.session.error_banner.as_deref().is_some_and(|error| {
+                error.contains("selected serverless account is not in the uploaded vault")
+                    || error == jcode_mobile_core::LOGIN_REFRESH_FAILED
+            })
+    }
+
+    fn dismiss_chat_error(&mut self, empty: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let blocked = self.session.error_banner.as_deref().and_then(ProviderBlock::from_detail).is_some();
+        let review = self.can_review_cloud_account();
+        self.session.apply_intent(LocalIntent::DismissError);
+        if review {
+            // A missing explicit pin is not permission to switch accounts,
+            // resend the prompt, or replace the current connection.
+            window.blur(cx);
+            self.model_picker = true;
+        } else if !blocked && (empty || matches!(self.session.phase, ConnectionPhase::Failed { .. })) {
+            self.reconnect(cx);
+        }
+        cx.notify();
+    }
+
     fn reconnect(&mut self, cx: &mut Context<Self>) {
+        // Keep the existing pump, drafts and in-flight work during path loss.
+        if self.phone_offline() {
+            return;
+        }
+        // A manual refresh must not replace the pump that owns the receipt.
+        if self.session.recall_in_flight() {
+            self.toast("Taking a message back. Refresh in a moment.");
+            cx.notify();
+            return;
+        }
         if self.is_local_chat() {
             self.reconnect_local_chat(cx);
             return;
@@ -1113,40 +1314,64 @@ impl MobileApp {
             c.stop();
         }
         let resume = self.session.session_id.clone();
-        self.start_connection(resume, cx);
+        let workspace = self.directory_workspace();
+        let directory = if resume.is_none() { self.session.working_dir.clone() } else { None };
+        let restore = resume.is_none() && directory.is_none() && !self.session.requested_home
+            && workspace == Workspace::Persistent;
+        self.open_cloud_connection(resume, directory, None, restore, workspace, cx);
         cx.notify();
     }
 
     // MARK: tabs
 
-    /// Desktop's + : a fresh session in a new tab, focused.
+    /// + opens a fresh editor, not a startup restore or a command to the laptop.
     fn new_tab(&mut self, cx: &mut Context<Self>) {
-        if self.account.is_none() {
+        let workspace = self.directory_workspace();
+        if self.insert_workspace_tab_after(self.active_tab, cx) {
+            self.open_cloud_connection(None, None, None, false, workspace, cx);
+            cx.notify();
+        }
+    }
+
+    fn new_cloud_tab(&mut self, workspace: Workspace, cx: &mut Context<Self>) {
+        if !self.insert_empty_tab_after(self.active_tab, cx) {
             return;
         }
-        haptics::play(Haptic::Light);
-        let id = self.next_tab;
-        self.next_tab += 1;
-        let at = self
-            .tab_order
-            .iter()
-            .position(|t| *t == self.active_tab)
-            .map_or(self.tab_order.len(), |i| i + 1);
-        self.tab_order.insert(at, id);
-        // New sessions join the strip of the session they were opened from.
-        self.map.set_row(id, self.map.row(self.active_tab));
-        self.park_active(cx);
-        self.active_tab = id;
-        self.session = SessionState::default();
-        self.start_connection(None, cx);
+        self.open_cloud_connection(None, None, None, workspace == Workspace::Persistent, workspace, cx);
         cx.notify();
     }
 
+    /// Insert beside the source without waking a parked session just to use
+    /// its location. `park_active` preserves that tab's draft and attachments.
+    fn insert_empty_tab_after(&mut self, source: u64, cx: &mut Context<Self>) -> bool {
+        if self.account.is_none() {
+            return false;
+        }
+        let Some(at) = self.tab_order.iter().position(|&tab| tab == source) else {
+            return false;
+        };
+        haptics::play(Haptic::Light);
+        let id = self.next_tab;
+        self.next_tab += 1;
+        self.tab_order.insert(at + 1, id);
+        self.map.set_row(id, self.map.row(source));
+        self.park_active(cx);
+        self.active_tab = id;
+        self.follow = true;
+        true
+    }
+
     fn park_active(&mut self, cx: &mut Context<Self>) {
+        self.queue_swipe = None;
+        self.suggestions_scroll = ScrollHandle::new();
+        self.synced.folder_pages = 0;
+        self.waking_draft = None;
+        let lazy_startup = self.park_pending_cloud();
         self.open_started = None;
         self.scroll_perf_started = None;
         self.cancel_voice(cx);
         self.close_camera();
+        self.attach.viewer = None;
         let draft = self.composer.read(cx).save_draft();
         let preview_composer = cx.new(|cx| {
             let mut input = TextInput::new("Message…", cx);
@@ -1157,18 +1382,21 @@ impl MobileApp {
             input
         });
         self.parked.push(ParkedTab {
-            lazy_startup: false,
+            lazy_startup,
             id: self.active_tab,
             connection: self.connection.take(),
             session: std::mem::take(&mut self.session),
             scroll: std::mem::replace(&mut self.transcript_scroll, ScrollHandle::new()),
-            expanded_tools: std::mem::take(&mut self.expanded_tools),
+            todos_expanded: std::mem::take(&mut self.todos_expanded),
+            todo_scroll: std::mem::replace(&mut self.todo_scroll, ScrollHandle::new()),
+            expanded_notices: std::mem::take(&mut self.expanded_notices),
             follow: self.follow,
             draft,
             preview_composer,
             preview_activity_orb: cx.new(|_| inline_orb()),
             preview_status_orb: cx.new(|_| inline_orb()),
             auto_send: self.auto_send.take(),
+            auto_send_path: self.auto_send_path,
             attachments: std::mem::take(&mut self.attach.pending),
         });
         self.attach.menu = false;
@@ -1178,63 +1406,101 @@ impl MobileApp {
     }
 
     fn focus_tab(&mut self, id: u64, cx: &mut Context<Self>) {
+        if id == self.active_tab {
+            self.reveal_review_tab(cx);
+            self.keep_current_tab();
+            self.remember_active_tab();
+            return;
+        }
         let Some(i) = self.parked.iter().position(|p| p.id == id) else {
             return;
         };
         self.park_active(cx);
         let p = self.parked.swap_remove(i);
         self.activate_parked(p, cx);
+        self.reveal_review_tab(cx);
+        self.remember_active_tab();
+        self.share_focused_tab();
         crate::haptics::play(crate::haptics::Haptic::Selection);
         cx.notify();
     }
 
     fn activate_parked(&mut self, p: ParkedTab, cx: &mut Context<Self>) {
+        self.queue_swipe = None;
+        self.waking_draft = None;
         let lazy = p.lazy_startup;
         self.active_tab = p.id;
         self.connection = p.connection;
         self.session = p.session;
         self.transcript_scroll = p.scroll;
-        self.expanded_tools = p.expanded_tools;
+        self.todos_expanded = p.todos_expanded;
+        self.todo_scroll = p.todo_scroll;
+        self.expanded_notices = p.expanded_notices;
         self.follow = p.follow;
         self.auto_send = p.auto_send;
+        self.auto_send_path = p.auto_send_path;
         self.attach.pending = p.attachments;
         self.composer
             .update(cx, |input, cx| input.restore_draft(p.draft, cx));
-        if lazy {
+        if self.is_local_chat() {
             self.stream_motion.reset();
-            if self.is_local_chat() {
-                self.activate_startup_local(cx);
-            } else if let Some(sid) = self.session.session_id.clone() {
+            self.activate_startup_local(cx);
+        } else if lazy {
+            self.stream_motion.reset();
+            if let Some(sid) = self.session.session_id.clone() {
                 self.start_connection(Some(sid), cx);
+            } else {
+                // The deferred Cloud tab restores the normal live catalog on
+                // first selection, not while the phone is using a computer.
+                self.session.session_title = None;
+                self.session.phase = ConnectionPhase::Connecting;
+                self.open_cloud_connection(None, None, None, true, Workspace::Discover, cx);
             }
+        } else if self.auto_send.is_some() {
+            // A connection or media batch can finish while parked. There may
+            // be no further event to flush the prompt after focus returns.
+            self.flush_pending_send(cx);
         }
+        self.restore_recalled_prompt(cx);
     }
 
     fn close_tab(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.remove_tab(id, true, cx);
+    }
+
+    fn remove_tab(&mut self, id: u64, manual: bool, cx: &mut Context<Self>) {
         if self.tab_order.len() <= 1 {
             return;
         }
         let Some(pos) = self.tab_order.iter().position(|t| *t == id) else {
             return;
         };
-        haptics::play(Haptic::Rigid);
-        if let Some(sid) = self.tab_session(id).and_then(|s| s.session_id.clone()) {
-            self.startup_dismissed.insert(sid);
+        if manual {
+            self.keep_current_tab();
+            haptics::play(Haptic::Rigid);
         }
+        let sibling = if id == self.active_tab {
+            let (prev, next) = self.tab_neighbors();
+            next.or(prev)
+        } else {
+            None
+        };
+        self.forget_tab_focus(id, manual);
         self.tab_order.remove(pos);
-        self.forget_local_chat(id);
-        self.tab_motion.remove(&id);
+        self.cancel_media_for_tab(id);
+        self.forget_local_chat(id, cx);
         if id == self.active_tab {
             self.open_started = None;
             self.cancel_voice(cx);
             if let Some(c) = self.connection.take() {
                 c.stop();
             }
-            let next = self.tab_order[pos.min(self.tab_order.len() - 1)];
+            let next = sibling.unwrap_or_else(|| self.tab_order[pos.min(self.tab_order.len() - 1)]);
             let i = self.parked.iter().position(|p| p.id == next).unwrap();
             let p = self.parked.swap_remove(i);
             self.attach.menu = false;
             self.activate_parked(p, cx);
+            self.remember_active_tab();
         } else if let Some(i) = self.parked.iter().position(|p| p.id == id) {
             if let Some(c) = self.parked.swap_remove(i).connection {
                 c.stop();
@@ -1244,7 +1510,14 @@ impl MobileApp {
         cx.notify();
     }
 
-    fn render_tab_menu(&self, id: u64, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn can_clear_tab(&self, id: u64) -> bool {
+        self.tab_menu == Some(id) && self.active_tab == id && self.screen == Screen::Chat
+            && !self.is_local_chat() && !self.session.is_processing && !self.session.transcript.is_empty()
+            && matches!(self.session.phase, ConnectionPhase::Connected)
+            && (self.offline || (self.connection.is_some() && self.session.session_id.is_some()))
+    }
+
+    fn render_tab_menu(&self, id: u64, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let s = self.tab_session(id);
         let title = s
             .and_then(|s| s.session_title.clone())
@@ -1252,22 +1525,25 @@ impl MobileApp {
         let session_id = s.and_then(|s| s.session_id.clone());
         let many = self.tab_order.len() > 1;
         let local = s.is_some_and(|s| self.session_is_local_chat(s));
-        let can_fork = self.account.is_some() && !self.offline && session_id.is_some() && !local;
-        let row = |key: &'static str, text: &'static str, color: Hsla, enabled: bool| {
+        let row = |key: &'static str, text: &str, color: Hsla, enabled: bool| {
             div()
                 .id(key)
                 .debug_selector(move || key.into())
+                .when(enabled, |d| d.a11y_button(text.to_owned()))
+                .flex_none()
+                .min_h(px(44.))
                 .px(px(12.))
                 .py(px(12.))
                 .rounded(px(10.))
                 .when(enabled, |d| d.cursor_pointer().hover(|d| d.bg(t.surface)))
-                .child(label(text, if enabled { color } else { t.text_muted }, 14.))
+                .child(label(text.to_owned(), if enabled { color } else { t.text_muted }, 14.))
         };
         let close = |this: &mut Self, cx: &mut Context<Self>| {
             this.tab_menu = None;
             cx.notify();
         };
-        let mut list = div().flex().flex_col().px(px(8.)).pt(px(6.));
+        let mut list = div().id(("tm-actions", id)).min_h_0().overflow_y_scroll()
+            .flex().flex_col().px(px(8.)).pt(px(6.));
         if id != self.active_tab {
             list = list.child(
                 row("tm-open", "Switch to tab", t.text, true).on_click(cx.listener(
@@ -1278,6 +1554,16 @@ impl MobileApp {
                 )),
             );
         }
+        list = list.child(row("tm-map", "Show map", t.text, true).on_click(
+            cx.listener(move |this, _, window, cx| {
+                if this.tab_menu == Some(id) {
+                    close(this, cx);
+                    window.blur(cx);
+                    window.dismiss_virtual_keyboard();
+                    this.show_session_map(cx);
+                }
+            }),
+        ));
         if let Some(sid) = session_id {
             list = list.child(row("tm-copy", "Copy session ID", t.text, true).on_click(
                 cx.listener(move |this, _, _, cx| {
@@ -1287,23 +1573,59 @@ impl MobileApp {
                 }),
             ));
         }
+        if !local {
+            list = list.child(row("tm-rename", "Rename", t.text, true).on_click(
+                cx.listener(move |this, _, _, cx| this.feel_rename_tab(id, cx)),
+            ));
+        }
+        for (key, action) in [
+            ("tm-fork", SessionShortcut::Fork),
+            ("tm-new-repo", SessionShortcut::Repo),
+            ("tm-new-home", SessionShortcut::Home),
+        ] {
+            let shortcut = self.tab_shortcut(id, action);
+            let enabled = shortcut.available();
+            list = list.child(row(key, &shortcut.label(false), t.text, enabled).when(enabled, |d| {
+                d.on_click(cx.listener(move |this, _, window, cx| {
+                    if this.tab_menu == Some(id) {
+                        close(this, cx);
+                        this.run_shortcut(&shortcut, window, cx);
+                    }
+                }))
+            }));
+        }
+        if self.can_clear_tab(id) {
+            // Window state expires when this menu leaves the tree. A reconnect or
+            // session swap on the same tab must also invalidate a confirmation.
+            let target = (self.session.session_id.clone(), self.session.connection_epoch);
+            let armed = window.use_keyed_state(("tm-clear-target", id), cx, |_, _| None);
+            let confirm = armed.read(cx).as_ref() == Some(&target);
+            let (key, title) = if confirm {
+                ("tm-clear-confirm", "Confirm clear conversation")
+            } else {
+                ("tm-clear", "Clear conversation")
+            };
+            list = list.child(row(key, title, t.error, true).on_click(cx.listener(move |this, _, _, cx| {
+                if !this.can_clear_tab(id) || target.0 != this.session.session_id
+                    || target.1 != this.session.connection_epoch { return; }
+                if !confirm {
+                    haptics::play(Haptic::Warning);
+                    armed.update(cx, |state, _| *state = Some(target.clone()));
+                    cx.notify();
+                } else if armed.read(cx).as_ref() == Some(&target) {
+                    haptics::play(Haptic::Rigid);
+                    this.session.apply_intent(LocalIntent::ClearedConversation);
+                    this.sync_turn_keepalive();
+                    this.send(|id| Request::Clear { id });
+                    close(this, cx);
+                }
+            })));
+            if confirm {
+                list = list.child(row("tm-clear-cancel", "Cancel", t.text, true)
+                    .on_click(cx.listener(move |this, _, _, cx| close(this, cx))));
+            }
+        }
         list = list
-            .child(
-                row("tm-rename", "Rename", t.text, !local).when(!local, |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| this.feel_rename_tab(id, cx)))
-                }),
-            )
-            .child(
-                row(
-                    "tm-fork",
-                    "Fork session",
-                    if can_fork { t.text } else { t.text_muted },
-                    can_fork,
-                )
-                .when(can_fork, |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| this.fork_tab(id, cx)))
-                }),
-            )
             .child(
                 row("tm-others", "Close other tabs", t.text, many).when(many, |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| {
@@ -1335,12 +1657,14 @@ impl MobileApp {
                     .id("tm-dismiss")
                     .debug_selector(|| "tm-dismiss".into())
                     .flex_1()
+                    .min_h(px(24.))
                     .on_click(cx.listener(move |this, _, _, cx| close(this, cx))),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .min_h_0()
                     .bg(t.background)
                     .rounded_t(px(18.))
                     .ink_top(t.text_muted)
@@ -1373,6 +1697,13 @@ impl MobileApp {
         mut rx: UnboundedReceiver<ConnectionOutput>,
         cx: &mut Context<Self>,
     ) {
+        // A retry or directory change can reuse the same tab and account
+        // while the old socket still has Attach/Disconnected events queued.
+        // The epoch moves with the session when the tab is parked.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+        let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.session.connection_epoch = epoch;
         let auth_generation = self.auth_generation;
         let opened = std::time::Instant::now();
         let mut history_logged = false;
@@ -1395,9 +1726,12 @@ impl MobileApp {
                     .update(cx, |this, cx| {
                         // Stopped sockets can still have queued events. Tab ids
                         // survive logout, so a tab match alone is not ownership.
-                        if this.auth_generation != auth_generation {
+                        if this.auth_generation != auth_generation
+                            || this.tab_session(tab).is_none_or(|s| s.connection_epoch != epoch)
+                        {
                             return false;
                         }
+                        this.note_review_cloud_activity(&batch);
                         // Apply the whole batch first: Attached can arrive with the
                         // catalog, and the foreground session must not seed itself.
                         let catalog = if this.startup_cloud_seeded {
@@ -1427,9 +1761,24 @@ impl MobileApp {
                             return false;
                         }
                         let was = this.session.is_processing;
+                        let newly_attached = batch.iter().any(|output| matches!(output,
+                            ConnectionOutput::Event(jcode_mobile_core::ApiEvent::Attached { session, .. })
+                                if this.session.session_id.as_ref() != Some(&session.session_id)));
                         for o in batch {
+                            let history = matches!(&o, ConnectionOutput::Event(jcode_mobile_core::ApiEvent::History { .. }));
                             this.retire_open_latency_for(&o);
                             this.session.apply(o);
+                            // A valid snapshot containing only hidden metadata
+                            // completes an open just like an empty snapshot.
+                            if history && this.session.transcript.is_empty() {
+                                this.open_started = None;
+                            }
+                        }
+                        if newly_attached {
+                            this.remember_active_tab();
+                            if this.execution_session() {
+                                this.prepare_next_cloud();
+                            }
                         }
                         if let Some(sessions) = catalog {
                             this.seed_startup_cloud(&sessions, cx);
@@ -1449,6 +1798,7 @@ impl MobileApp {
                         }
                         this.sync_live_activity();
                         this.flush_pending_send(cx);
+                        this.restore_recalled_prompt(cx);
                         // Presentation releases visible blocks in render_chat; raw data is already current.
                         cx.notify();
                         true
@@ -1470,59 +1820,106 @@ impl MobileApp {
         .detach();
     }
 
-    fn send(&self, build: impl FnOnce(u64) -> Request) {
+    fn send(&mut self, build: impl FnOnce(u64) -> Request) {
         if self.offline {
             return;
         }
         if let Some(c) = &self.connection {
-            c.send(build);
+            c.send(|id| {
+                let request = build(id);
+                if matches!(request, Request::SoftInterrupt { .. } | Request::SoftInterruptWithImages { .. }) {
+                    self.session.bind_queued_interrupt(id);
+                }
+                request
+            });
         }
+    }
+
+    fn queue_external_prompt(&mut self, prompt: Option<String>) {
+        self.auto_send = prompt;
+        self.auto_send_path = self.phone_path_epoch;
     }
 
     /// External prompts belong to their tab and must not overwrite work typed
     /// while that tab was connecting. Preserve selection and scroll as well.
     fn flush_pending_send(&mut self, cx: &mut Context<Self>) {
-        if self.session.phase != ConnectionPhase::Connected || self.session.session_id.is_none() {
+        // Cloud wakeups and notification auto-send never own local editors.
+        if self.is_local_chat() { return; }
+        if matches!(self.session.phase, ConnectionPhase::Failed { .. } | ConnectionPhase::Disconnected) {
+            self.waking_draft = None;
+        }
+        if self.phone_offline() || self.session.phase != ConnectionPhase::Connected
+            || self.session.session_id.is_none() || self.attaching_media()
+        {
             return;
         }
-        let Some(text) = self.auto_send.take() else {
-            return;
-        };
-        let draft = self.composer.read(cx).save_draft();
-        self.composer
-            .update(cx, |input, cx| input.set_text(text, cx));
-        let photos = std::mem::take(&mut self.attach.pending);
-        self.send_draft(cx);
-        self.attach.pending = photos;
-        self.composer
-            .update(cx, |input, cx| input.restore_draft(draft, cx));
+        if let Some((sid, text, media)) = self.waking_draft.take()
+            && self.session.session_id.as_ref() == Some(&sid)
+            && self.composer.read(cx).text() == text
+            && self.attach.pending.iter().map(|i| i.id).eq(media)
+        {
+            self.send_draft(cx);
+        }
+        // The editor and its media can belong to a still-transcribing voice
+        // message. Even temporarily borrowing it would cancel that message.
+        if let Some(text) = self.auto_send.take() && !text.trim().is_empty() {
+            if self.auto_send_path == self.phone_path_epoch {
+                self.submit_ready_cloud(text.trim().to_owned(), Vec::new(), cx);
+            } else if let Some(id) = self.session.session_id.clone() {
+                // A fresh tab might not have had an ID yet at path loss.
+                self.session.save_unsent_prompt(id, text);
+                self.restore_recalled_prompt(cx);
+            }
+        }
     }
 
     fn send_draft(&mut self, cx: &mut Context<Self>) {
+        // Keyboard submit must respect the same guard as the touch control.
+        if self.phone_offline() || self.attaching_media() || self.voice.starting || self.voice.recording.is_some()
+            || self.voice.busy || self.voice.sending()
+        {
+            return;
+        }
         if self.is_local_chat() {
             self.send_local_draft(cx);
             return;
         }
-        let mut text = self.composer.read(cx).text().trim().to_string();
+        let text = self.composer.read(cx).text().trim().to_string();
+        if self.session.phase == ConnectionPhase::Sleeping
+            && let Some(sid) = self.session.session_id.clone()
+            && let Some(connection) = &self.connection
+        {
+            if !text.is_empty() || !self.attach.pending.is_empty() {
+                self.waking_draft = Some((sid, self.composer.read(cx).text().to_owned(),
+                    self.attach.pending.iter().map(|image| image.id).collect()));
+            }
+            connection.resume();
+            self.session.phase = ConnectionPhase::Connecting;
+            cx.notify();
+            return;
+        }
         if (text.is_empty() && self.attach.pending.is_empty())
             || self.session.phase != ConnectionPhase::Connected
             || self.session.session_id.is_none()
         {
             return;
         }
-        static ASKED: std::sync::Once = std::sync::Once::new();
         self.cancel_voice(cx);
+        let images = std::mem::take(&mut self.attach.pending);
+        self.attach.menu = false;
+        self.composer.update(cx, |t, cx| t.set_text("", cx));
+        self.submit_ready_cloud(text, images, cx);
+    }
+
+    fn submit_ready_cloud(
+        &mut self, text: String, images: Vec<jcode_mobile_core::SessionImage>, cx: &mut Context<Self>,
+    ) {
+        static ASKED: std::sync::Once = std::sync::Once::new();
         if !self.offline {
             ASKED.call_once(crate::notify::request_permission);
         }
-        let images = std::mem::take(&mut self.attach.pending);
-        if text.is_empty() {
-            text = attachments::caption(&images);
-        }
         self.send_prompt(text, images);
-        self.attach.menu = false;
         self.feel_sent();
-        self.composer.update(cx, |t, cx| t.set_text("", cx));
         self.stream_motion.reset();
         self.follow = true;
         // A new outgoing prompt explicitly resumes native tail following.
@@ -1549,7 +1946,7 @@ impl MobileApp {
         cx: &mut Context<Self>,
     ) {
         if generation != self.auth_generation
-            || !account_profile::same_account(self.account.as_ref(), expected)
+            || !account_profile::same_account(self.account_for_cleanup(), expected)
             || self.delete_step != 2
         {
             return;
@@ -1567,7 +1964,7 @@ impl MobileApp {
         if self.offline {
             return;
         }
-        let Some(account) = self.account.clone() else {
+        let Some(account) = self.account_for_cleanup().cloned() else {
             return;
         };
         match self.delete_step {
@@ -1587,7 +1984,7 @@ impl MobileApp {
                     this.update(cx, |this, cx| {
                         if result.is_err()
                             && generation == this.auth_generation
-                            && account_profile::same_account(this.account.as_ref(), &expected)
+                            && account_profile::same_account(this.account_for_cleanup(), &expected)
                             && this.delete_step == 2
                         {
                             haptics::play(Haptic::Error);
@@ -1604,8 +2001,16 @@ impl MobileApp {
     }
 
     fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.queue_swipe = None;
+        self.select_reports(None);
+        if let Some(store) = &self.ai_sharing {
+            store.clear_ai_sharing();
+        }
         #[cfg(target_os = "android")]
         crate::notify::keep_alive(false);
+        // An upgraded installation may have registered its token on an older
+        // build. Forget it before dropping a login that declined sharing.
+        self.unregister_push(cx);
         self.invalidate_auth();
         self.discard_account_workspace(cx);
         self.sign_in_error = None;
@@ -1616,12 +2021,14 @@ impl MobileApp {
         if !self.offline {
             ios_system::forget_index();
         }
-        self.unregister_push(cx);
         if !self.offline {
             self.store.clear();
+            PrefsStore::default_location().clear_tabs();
             jcode_mobile_core::transcript_cache::clear_session_list();
         }
         self.account = None;
+        self.sync_ring(false, cx);
+        self.sync_wearables(cx);
         self.login_token = None;
         self.screen = Screen::SignIn;
         cx.notify();
@@ -1638,35 +2045,43 @@ struct ParkedTab {
     connection: Option<Connection>,
     session: SessionState,
     scroll: ScrollHandle,
+    todos_expanded: bool,
+    todo_scroll: ScrollHandle,
     draft: InputDraft,
     /// Separate, unfocused viewer so a swipe never mounts the active editor twice.
     preview_composer: Entity<TextInput>,
     preview_activity_orb: Entity<gpui_thinking_orbs::ThinkingOrb>,
     preview_status_orb: Entity<gpui_thinking_orbs::ThinkingOrb>,
     auto_send: Option<String>,
-    expanded_tools: std::collections::HashSet<String>,
+    auto_send_path: u64,
+    expanded_notices: std::collections::HashSet<String>,
     follow: bool,
 }
 
 /// A read-only map: exploring it never starts capture or changes sessions.
 fn gesture_map(t: &Theme) -> gpui::Div {
-    let zone = |arrow, title, color: Hsla| div().relative().flex().flex_col()
-        .items_center().justify_center().min_w_0().p(px(6.)).rounded(px(12.))
-        .bg(color.opacity(0.13)).child(crate::ink_border::ink_frame(12., color))
-        .child(label(arrow, color, 21.)).child(label(title, t.text_strong, 12.));
+    let zone = |color: Hsla| div().relative().flex().flex_col()
+        .items_center().justify_center().min_w_0().rounded(px(12.))
+        .bg(color.opacity(0.13)).child(crate::ink_border::ink_frame(12., color));
     div().relative().flex().flex_col().gap(px(8.)).p(px(12.)).rounded(px(18.))
         .bg(t.raised).child(crate::ink_border::ink_frame(18., t.border_focus))
         .child(label("Chat gesture map", t.text_strong, 14.))
-        .child(label("Start in the colored area. Follow the arrow.", t.text_secondary, 12.))
-        .child(div().flex().gap(px(4.)).h(px(124.))
-            .child(zone("→", "Sessions", t.ok).w(gpui::relative(0.30)))
-            .child(zone("← →", "Switch tabs", t.warning).flex_1()
+        .child(label(format!("Sessions: swipe right from the left edge ({:.0}%).",
+            sidebar::PULL_ZONE_SHARE * 100.), t.text_secondary, 12.).whitespace_normal())
+        .child(label("In Sessions, swipe left on an open tab to close it. Tap outside the sidebar to dismiss it.", t.text_secondary, 12.).whitespace_normal())
+        .child(div().debug_selector(|| "gesture-zones".into()).flex().gap(px(4.)).h(px(124.))
+            .child(zone(t.ok).debug_selector(|| "gesture-drawer-zone".into())
+                .w(gpui::relative(sidebar::PULL_ZONE_SHARE)).flex_none()
+                .child(label("→", t.ok, 18.)))
+            .child(zone(t.warning).flex_1().p(px(6.))
+                .child(label("← →", t.warning, 21.))
+                .child(label("Switch tabs", t.text_strong, 12.))
                 .child(label("← Past last: new session", t.text_secondary, 10.))))
         .child(label("Message box", t.text_secondary, 11.))
         .child(div().relative().flex().flex_wrap().justify_center().gap(px(10.)).p(px(10.))
             .rounded(px(18.)).bg(t.selection).child(crate::ink_border::ink_frame(18., t.border_focus))
             .child(label("↑ Voice", t.text_strong, 13.)).child(label("→ Camera", t.text_strong, 13.)))
-        .child(label("Voice: at the newest message, pull up and speak. Slide back down to send, or pull farther and lift to lock. Tap × to discard.", t.text_secondary, 12.))
+        .child(label("Voice: pull up from the input line and speak, even while reading older messages. Lift or slide back down to send. Tap × to discard.", t.text_secondary, 12.))
 }
 
 fn label(text: impl Into<SharedString>, color: Hsla, size: f32) -> gpui::Div {
@@ -1674,28 +2089,6 @@ fn label(text: impl Into<SharedString>, color: Hsla, size: f32) -> gpui::Div {
         .text_size(crate::system::fs(size))
         .text_color(color)
         .child(text.into())
-}
-
-/// Desktop's `composer_pill`: 22px rounded-full chip on prompt paper,
-/// 10.5px dim text that truncates.
-fn pill(id: &'static str, text: impl Into<SharedString>, t: &Theme) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .a11y_text_button()
-        .flex_none()
-        .h(px(22.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .rounded_full()
-        .ink_border(999., t.text_muted)
-        .text_size(crate::system::fs(10.5))
-        .text_color(t.text_secondary)
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .cursor_pointer()
-        .child(div().min_w_0().w_full().min_w_0().truncate().child(text.into()))
 }
 
 /// Outlined, fully rounded action (desktop's composer/tab outline language).
@@ -1762,26 +2155,23 @@ fn orb_state(activity: &str) -> gpui_thinking_orbs::OrbState {
     }
 }
 
-/// Which product object turns for an activity: the form tower while
-/// reasoning, the jcode donut while writing, the justrust gear while tools
-/// run, and the kernel for everything else.
+/// FrameKernel is a stationary environment indicator, never a busy state.
 fn activity_shape(activity: &str) -> crate::ink::Shape {
     use crate::ink::Shape;
     match activity {
         "thinking" => Shape::Form,
-        "responding" => Shape::Donut,
         "running tools" => Shape::Gear,
-        _ => Shape::Kernel,
+        _ => Shape::Donut,
     }
 }
 
 /// An ink spinner followed by a status line.
-fn orb_row(shape: crate::ink::Shape, text: impl Into<SharedString>, color: Hsla) -> gpui::Div {
+fn orb_row(text: impl Into<SharedString>, color: Hsla) -> gpui::Div {
     div()
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(crate::ink_border::ink_object_spinner(shape, 20., color))
+        .child(crate::ink_border::ink_spinner(20., color))
         .child(label(text, color, 12.))
 }
 
@@ -1822,22 +2212,49 @@ impl MobileApp {
         }
     }
 
-    fn render_sign_in(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    // Preserve the 44pt buttons at large type without letting their text
+    // spill past the background (especially when dimmed on a dark screen).
+    fn provider_font(&self, base: f32, title: &str, mark_and_gap: f32) -> gpui::Pixels {
+        let room = self.content_width() - 40. - 16. - mark_and_gap;
+        crate::system::fs(base).min(px((room / (0.6 * title.chars().count() as f32)).max(11.)))
+    }
+
+    fn render_sign_in(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.pending_account.is_some() {
+            return self.render_ai_permission(t, cx);
+        }
         let code_step = self.login_token.is_some();
+        let height = self.usable_height(window);
+        let compact = height + self.kb_lift < 580. || crate::system::text_scale() > 1.25;
+        let gap = if compact { 8. } else { 14. };
+        // On a short keyboard viewport keep the active field, submit button
+        // and explanation together. A pending browser login can still be canceled.
+        let providers = !code_step && !self.direct_form
+            && (!self.keyboard_up || height >= 360. || self.browser_login.is_some());
+        // Reserve the guidance lines, not a fixed 220pt of bottom padding.
+        // Going offline (or from 9s to 10s) must not move the tap targets.
+        const HELP: &str = "Check Wi-Fi or mobile data.";
+        let line = crate::system::fs(18.);
+        let help_width = HELP.len() as f32 * 0.6 * f32::from(crate::system::fs(13.));
+        let status_height = line * if help_width > self.content_width() - 40. { 3. } else { 2. };
         // Keep an explicit action: the iOS number pad has no return key.
         let status: Option<String> = match (code_step, self.signing_in) {
+            _ if let Some(phone) = self.phone_notice() => {
+                phone.schedule("sign-in-outage", window, cx);
+                Some(format!("{}\n{HELP}", phone.title()))
+            }
+            (false, true) if self.direct_form => Some("Pairing…".into()),
             (false, true) => Some("Sending a code…".into()),
             (true, true) => Some("Signing in…".into()),
             (true, false) => Some(format!(
-                "We emailed a code to {}. Enter it above.",
+                "Enter the code sent to\n{}",
                 self.email.read(cx).text().trim()
             )),
             (false, false) => None,
         };
-        let apple = (!code_step && !self.direct_form && !cfg!(target_os = "android")).then(|| self.render_apple_button(cx));
-        // Fixed layout: branding fills whatever space is left above, the form
-        // is pinned to the bottom. The screen's bottom padding grows with the
-        // keyboard, so the form rides up above it and nothing else moves.
+        let apple = (providers && !cfg!(target_os = "android")).then(|| self.render_apple_button(cx));
+        // Only spare space goes below the form. Keep the whole stack scrollable
+        // for large accessibility sizes, long account errors and landscape.
         div()
             .id("sign-in")
             .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
@@ -1846,46 +2263,60 @@ impl MobileApp {
             })
             .size_full()
             .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .px(px(20.))
-            .child(
+            .when(height < 480., |d| d.child(div().flex_1().min_h_0()))
+            .when(height >= 480., |d| d.child(
                 div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
+                    .flex_auto()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(18.))
-                    // The logo gives way to the form: with the keyboard up or an error shown there is no room for it.
-                    .when(!(self.kb_lift > 1. || self.sign_in_error.is_some()), |d| d.child(crate::donut::spinning_donut(140., t.text_strong, self.started)))
-                    .child(label(if self.direct_form { "Connect to your computer" } else { "Sign in to Jcode Cloud" }, t.text_strong, 22.).flex_none().w_full().min_w_0().whitespace_normal().text_center().line_height(crate::system::fs(30.))),
-            )
+                    .gap(px(gap))
+                    .pb(px(gap))
+                    .child(crate::donut::spinning_donut(
+                        if compact { 80. } else { 140. },
+                        t.text_strong,
+                        self.started,
+                    ))
+                    .child(
+                        label(if self.direct_form { "Connect to your computer" } else { "Sign in to Jcode Cloud" }, t.text_strong, 22.)
+                            .debug_selector(|| "sign-in-heading".into())
+                            .w_full()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .text_center()
+                            .line_height(crate::system::fs(30.)),
+                    ),
+            ))
             .child(
                 div()
                     .id("sign-in-form")
                     .w_full()
                     .min_w_0()
-                    .max_h_full()
-                    .overflow_y_scroll()
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
-                    // Keyboard hidden: a spacer holds the form near the
-                    // middle. It shrinks as the keyboard slides up, so the
-                    // form glides onto the keyboard instead of jumping.
-                    .pb(px(16. + (220. - self.kb_lift).max(0.)))
+                    .gap(px(gap))
+                    .pb(px(gap))
                     .when_some(self.sign_in_error.clone(), |d, e| {
                         d.child(banner(&e, t.error, t))
                     })
                     .children(apple)
                     // Apple is offered alongside Google on iOS and in the
                     // phone preview. Both use the same Jcode account backend.
-                    .when(!code_step && !self.direct_form, |d| {
+                    .when(providers, |d| {
                         let waiting = self.browser_login.is_some();
+                        let title = if waiting {
+                            "Google · Tap to cancel".to_owned()
+                        } else {
+                            "Continue with Google".to_owned()
+                        };
                         d.child(
                             div()
                                 .id("google")
@@ -1899,17 +2330,15 @@ impl MobileApp {
                                 .rounded_full()
                                 .bg(gpui::white())
                                 .text_color(gpui::black())
-                                .text_size(crate::system::fs(14.))
+                                .text_size(self.provider_font(14., &title, if waiting { 0. } else { 28. }))
                                 .cursor_pointer()
                                 .active(|s| s.opacity(0.85))
+                                .when(!waiting && self.phone_offline(), |d| d.opacity(0.6))
+                                .when(waiting, |d| d.child(crate::icons::spinner(self.spinner_step, 14., gpui::black())))
                                 .when(!waiting, |d| {
                                     d.child(gpui::img(google_mark()).size(px(18.)).flex_none())
                                 })
-                                .child(if waiting {
-                                    "Waiting for Google… (tap to cancel)".to_string()
-                                } else {
-                                    "Continue with Google".into()
-                                })
+                                .child(title)
                                 .on_click(cx.listener(|this, _, _, cx| this.google_sign_in(cx))),
                         )
                         .child(
@@ -1918,9 +2347,9 @@ impl MobileApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(10.))
-                                .child(div().flex_1().h(px(1.)).bg(t.border))
+                                .child(ink_divider(t.border).flex_1())
                                 .child(label("or use email", t.text_muted, 12.))
-                                .child(div().flex_1().h(px(1.)).bg(t.border)),
+                                .child(ink_divider(t.border).flex_1()),
                         )
                     })
                     .when(!self.direct_form, |d| d.child(div().id(if code_step { "code-input" } else { "email-input" }).debug_selector(move || if code_step { "code-input".into() } else { "email-input".into() }).w_full().child(if code_step { self.code.clone() } else { self.email.clone() })))
@@ -1938,7 +2367,7 @@ impl MobileApp {
                             } else {
                                 "Send code"
                             },
-                            !self.signing_in,
+                            !self.signing_in && !self.phone_offline(),
                             t,
                         )
                         .a11y_text_button()
@@ -1948,37 +2377,30 @@ impl MobileApp {
                     .when(self.direct_form, |d| {
                         d.child(div().id("direct-origin-input").debug_selector(|| "direct-origin-input".into()).w_full().child(self.direct_origin.clone()))
                             .child(div().id("direct-code-input").debug_selector(|| "direct-code-input".into()).w_full().child(self.direct_code.clone()))
-                            .child(
-                                outline_button(
-                                    "submit-direct-pair",
-                                    if self.signing_in { "Pairing…" } else { "Pair this phone" },
-                                    !self.signing_in,
-                                    t,
-                                )
+                            .child(outline_button("submit-direct-pair", "Pair this phone", !self.signing_in && !self.phone_offline(), t)
                                 .a11y_text_button()
-                                .flex_none()
-                                .on_click(cx.listener(|this, _, _, cx| this.direct_pair(cx))),
-                            )
-                            .child(label(
-                                "Run `jcode pair --harness` on your computer, then enter its Tailscale HTTPS address and the code.",
-                                t.text_secondary,
-                                13.,
-                            ).w_full().min_w_0().whitespace_normal().text_center())
+                                .on_click(cx.listener(|this, _, _, cx| this.direct_pair(cx))))
                     })
-                    .when_some(status.filter(|_| !self.direct_form), |d, s| {
-                        let row = if self.signing_in {
-                            orb_row(crate::ink::Shape::Kernel, s, t.text_secondary)
+                    .child(div().min_h(status_height).when_some(status, |d, s| {
+                        let row = if self.signing_in && !self.phone_offline() {
+                            orb_row(s, t.text_secondary)
                         } else {
                             div().child(
                                 label(s, t.text_secondary, 13.)
                                     .w_full()
                                     .min_w_0()
+                                    .line_height(line)
                                     .whitespace_normal()
                                     .text_center(),
                             )
                         };
-                        d.child(row.w_full().min_w_0().flex().justify_center())
-                    })
+                        d.child(row.w_full().min_w_0().flex().justify_center()
+                            .id("sign-in-status")
+                            .debug_selector(|| "sign-in-status".into())
+                            .when_some(self.phone_notice(), |d, issue| d
+                                .role(gpui::Role::Status)
+                                .aria_label(format!("{}. {HELP}", issue.spoken_title()))))
+                    }))
                     .when(code_step && !self.signing_in, |d| {
                         d.child(
                             div()
@@ -2022,168 +2444,151 @@ impl MobileApp {
                         )
                     }),
             )
+            .child(div().flex_1().flex_grow(2.).min_h_0())
+            .when(self.shows_privacy_policy() && !code_step && !self.keyboard_up, |d| {
+                d.child(privacy::policy_button(t))
+            })
             .into_any_element()
     }
 
-    /// Fixed menu and add controls flank a horizontally scrollable session strip.
-    fn render_header(&mut self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::tabs;
-        // Phone width minus side buttons and padding.
-        let width = self.content_width();
-        let viewport = (width - 2. * 10. - 2. * 44. - 2. * 6.).max(40.);
-        let count = self.tab_order.len();
-        let track = tabs::strip_width(viewport, count);
-        let selected = self
-            .tab_order
-            .iter()
-            .position(|id| *id == self.active_tab)
-            .unwrap_or(0);
-        let preview = self.swipe.preview(selected > 0, selected + 1 < count);
-        let destination =
-            preview.map(|(direction, progress)| ((selected as i32 + direction) as usize, progress));
-        let morph = destination.filter(|_| !crate::system::reduce_motion());
-        let targets = if let Some((target, progress)) = morph {
-            tabs::swipe_layout(track, count, selected, target, progress)
-        } else {
-            tabs::layout(track, count, selected)
-        };
-        // Reveal a newly selected session, but never fight manual strip scrolling.
-        let anchor = (self.active_tab, count, viewport.to_bits());
-        if self.tab_strip_anchor != Some(anchor) {
-            if let Some(tab) = targets.get(selected) {
-                let x = (tab.left + tab.width / 2. - viewport / 2.).clamp(0., track - viewport);
-                self.tab_strip_scroll.set_offset(gpui::point(px(-x), px(0.)));
-            }
-            self.tab_strip_anchor = Some(anchor);
-        }
-        // Ease toward targets; snap on first sight or track change.
-        let now = std::time::Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.05);
-        self.last_frame = now;
-        let snap = self.tab_track_width != track;
-        self.tab_track_width = track;
-        let mut moving = false;
-        let geometry: Vec<tabs::TabGeometry> = self
-            .tab_order
-            .iter()
-            .zip(&targets)
-            .map(|(id, target)| {
-                let g = self.tab_motion.entry(*id).or_insert(*target);
-                if snap || morph.is_some() {
-                    *g = *target;
-                } else {
-                    moving |= tabs::step_toward(g, *target, dt);
-                }
-                *g
-            })
-            .collect();
-        if moving {
-            cx.notify();
-        }
-        let visual_selected = morph
-            .filter(|(_, progress)| *progress >= 0.5)
-            .map(|(target, _)| target)
-            .unwrap_or(selected);
-        let order = tabs::paint_order(count, visual_selected);
+    /// Reserve one full tap target to the right of the fitted workspace strip.
+    fn render_header(
+        &mut self,
+        tab: u64,
+        t: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.render_session_tabs(tab, false, t, window, cx)
+    }
+
+    /// The overview keeps the same tab positions as the chat. Its stationary
+    /// header is the only interactive strip above the projected chat panels.
+    fn render_session_tabs(
+        &mut self,
+        tab: u64,
+        overview: bool,
+        t: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        use crate::ink_border::tab_mark;
+        const LEFT: f32 = 10.;
+        const RIGHT: f32 = 2.;
+        const ADD: f32 = 44.;
+        const BAR_CENTER: f32 = 21.; // Centre above the focus underline.
+        const BAR_HEIGHT: f32 = 24.;
+        let viewport = (self.content_width() - LEFT - RIGHT - ADD).max(40.);
+        let live = tab == self.active_tab;
+        let number = self.tab_workspace(tab).number();
+        let digits = (number.ilog10() + 1) as f32;
+        let number_width = (8. * digits).min(viewport * 0.75);
+        let slots = self.tab_strip_slots(tab, viewport, number_width, overview, window, cx);
         let mut strip = div()
             .id("session-tabs")
+            .debug_selector(move || if overview { "map-tab-viewport" } else { "session-tab-viewport" }.into())
             .role(gpui::Role::TabList)
             .relative()
             .flex_none()
-            .w(px(track))
+            .overflow_hidden()
+            .w(px(viewport))
             .h(px(44.));
-        for &pos in &order {
-            let id = self.tab_order[pos];
-            let g = geometry[pos];
-            let focused = pos == selected;
-            // Derive the outline from animated geometry so cancellation and
-            // tap-driven switches fade with the size, rather than jumping.
-            let outline_weight = ((g.height - (tabs::TAB_HEIGHT - 2.0)) / 2.0).clamp(0.0, 1.0);
-            let visible = g.width;
+        if let Some(selected) = slots.iter().find(|s| s.id == tab) {
+            // The number belongs to the group, not to a tab or the traveling
+            // underline. Fade it in against the group's first mark as it opens.
+            let (label_left, opacity) = tab_metrics::workspace_label(&slots, selected.group_start, number_width);
+            strip = strip.child(
+                div()
+                    .debug_selector(move || if overview { format!("map-workspace-number-{number}") } else { format!("workspace-number-{number}") })
+                    .absolute().left(px(label_left)).top(px(BAR_CENTER - 8.))
+                    .w(px(number_width)).h(px(16.)).line_height(px(16.))
+                    .text_size(px(1.5 * number_width / digits))
+                    .text_center().whitespace_nowrap().text_color(t.text_strong)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .opacity(opacity)
+                    .child(number.to_string()),
+            );
+            // Stretch between marks, then contract back to the resting stroke.
+            let x: f32 = slots.iter().map(|s| s.center * s.focus).sum();
+            let width = slots.iter().map(|s| {
+                s.focus * (s.width.clamp(8., 14.) + 16. * (1. - s.focus))
+            }).sum::<f32>().min(22.);
+            strip = strip.child(
+                tab_mark(width, 2., t.text_strong, 1.)
+                    .debug_selector(move || if overview { "map-tab-focus" } else { "tab-focus" }.into())
+                    .absolute()
+                    .left(px((x - width / 2.).clamp(0., viewport - width)))
+                    .bottom(px(3.)),
+            );
+        }
+        // Snap shared edges, not each width independently. Otherwise a
+        // fractional slot can steal a pixel from the next tap target.
+        let scale = window.scale_factor();
+        let snap = |x: f32| (x * scale).round() / scale;
+        for slot in slots {
+            let left = snap(slot.left);
+            let right = snap(slot.left + slot.width);
+            let id = slot.id;
+            let focused = id == tab;
+            let tile = self.laptop_tile(id);
             let s = self.tab_session(id);
-            let title: SharedString = s
-                .and_then(|s| s.session_title.clone())
-                .unwrap_or_else(|| "New session".into())
-                .into();
-            // Busy tabs show the ink spinner; idle ones show only the title.
+            let metrics = s.map(|session| tab_metrics::Metrics::read(session, self.computer_session(id)))
+                .unwrap_or_default();
+            let mut title = s.and_then(|s| s.session_title.clone()).unwrap_or_else(|| "New session".into());
+            if let Some(tile) = tile {
+                title.push_str(", ");
+                title.push_str(&tile.description());
+            } else if focused {
+                title = format!("Workspace {number}, {title}");
+            }
+            metrics.describe(&mut title);
             let busy =
                 s.is_some_and(|s| matches!(s.phase, ConnectionPhase::Connected) && s.is_processing);
-            let pad = (visible / 12.).min(6.);
-            // Focused tab lifts slightly off the bar; others sit flush with it.
-            let held = self.feel.g.tab_scrub().is_some_and(|(origin, dx)| {
+            if busy {
+                title.push_str(", working");
+            }
+            let held = live && self.feel.g.tab_scrub().is_some_and(|(origin, dx)| {
                 if dx.abs() < crate::gestures::SLOP {
                     origin == id
                 } else {
                     focused
                 }
             });
-            let bg = if held {
-                t.accent.opacity(0.18)
-            } else if focused {
-                t.raised
+            let width = tab_metrics::mark_width(&slot);
+            let progress = metrics.progress();
+            // The track is already faint. Keep it legible in unfocused tabs.
+            let opacity = 0.82 + 0.18 * slot.focus;
+            let center = slot.center - left;
+            let mark = if busy {
+                let animate = live && (overview || !self.map.visible());
+                div().flex_none().w(px(width)).h(px(BAR_HEIGHT)).child(
+                    div().size_full()
+                        .debug_selector(move || if overview { format!("map-tab-flow-{id}") } else { format!("tab-flow-{id}") })
+                        .child(crate::ink_border::inkflow(id, metrics.ink(t), progress, animate)),
+                )
             } else {
-                t.background
+                tab_mark(width, BAR_HEIGHT, metrics.ink(t), progress)
             };
-            // Keep inactive labels and outlines visible against the header.
-            let content = div()
-                .absolute()
-                .top(px((44. - g.height) / 2.))
-                .h(px(g.height))
-                .left_0()
-                .w(px(visible))
-                .px(px(pad))
-                .flex()
-                .justify_center()
-                .items_center()
-                .gap(px((visible / 12.).min(6.)))
-                .overflow_hidden()
-                .when(visible > 14. && busy, |d| {
-                    d.child(crate::ink_border::ink_spinner(13., t.text))
-                })
-                .when(visible > 40., |d| {
-                    d.child(
-                        label(title.clone(), if focused { t.text_strong } else { t.text_secondary }, 12.)
-                            .min_w_0()
-                            .w_full().min_w_0().truncate(),
-                    )
-                });
             strip = strip.child(
                 div()
                     .id(("tab", id))
-                    .debug_selector(move || format!("tab-{id}"))
+                    .debug_selector(move || if overview { format!("map-tab-{id}") } else { format!("tab-{id}") })
                     .role(gpui::Role::Tab)
                     .aria_label(title)
                     .aria_selected(focused)
                     .absolute()
-                    .left(px(g.left))
+                    .left(px(left))
                     .bottom_0()
-                    .w(px(g.width))
+                    .w(px(right - left))
                     .h(px(44.))
                     .cursor_pointer()
-                    // Preserve the compact pill while making the full row a
-                    // forgiving touch target, including its long-press area.
+                    .when(held, |d| d.rounded_full().bg(t.text_strong.opacity(0.12)))
                     .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .top(px((44. - g.height) / 2.))
-                            .h(px(g.height))
-                            .rounded_full()
-                            .bg(bg)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .when(!held, |d| d.opacity(0.45 + 0.55 * outline_weight))
-                                    .child(crate::ink_border::ink_frame(
-                                        g.height / 2.,
-                                        if held { t.text } else { t.text_muted },
-                                    )),
-                            ),
+                        mark.opacity(opacity)
+                            .debug_selector(move || if overview { format!("map-tab-mark-{id}") } else { format!("tab-mark-{id}") })
+                            .absolute().left(px(center - width / 2.)).top(px(BAR_CENTER - BAR_HEIGHT / 2.)),
                     )
-                    .child(content)
-                    .child(self.feel_tab_hit(id))
+                    .when(live && !overview, |d| d.child(self.feel_tab_hit(id)))
                     // The root recognizer owns hold-to-scrub; quick taps switch.
                     .on_mouse_up(
                         gpui::MouseButton::Left,
@@ -2191,7 +2596,9 @@ impl MobileApp {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab_hold = None;
-                        if !std::mem::take(&mut this.hold_fired) {
+                        if overview {
+                            this.open_map_session(id, cx);
+                        } else if !std::mem::take(&mut this.hold_fired) {
                             this.focus_tab(id, cx);
                         }
                     })),
@@ -2201,80 +2608,56 @@ impl MobileApp {
         div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .px(px(10.))
+            .pl(px(LEFT))
+            .pr(px(RIGHT))
             .h(px(48.))
             .bg(t.background)
-            .child(
-                div()
-                    .id("menu")
-                    .a11y_button("Sessions")
-                    .debug_selector(|| "menu".into())
-                    .flex_none()
-                    .size(px(44.))
-                    .rounded_full()
-                    .active(|s| s.bg(t.surface))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(t.text_secondary)
-                    .text_size(crate::system::fs(16.))
-                    .cursor_pointer()
-                    .child(crate::ink_border::ink_icon(
-                        "icons/menu.svg",
-                        20.,
-                        20.,
-                        t.text_secondary,
-                    ))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_drawer(window, cx))),
-            )
-            .child(div().id("session-tab-viewport").debug_selector(|| "session-tab-viewport".into())
-                .w(px(viewport)).h(px(44.)).flex_none().overflow_x_scroll()
-                .track_scroll(&self.tab_strip_scroll).child(strip))
+            .child(strip)
             .child(
                 div()
                     .id("new-session")
-                    .a11y_button("New session")
-                    .debug_selector(|| "new-session".into())
+                    .debug_selector(move || if overview { "map-new-session" } else { "new-session" }.into())
                     .flex_none()
-                    .size(px(44.))
+                    .size(px(ADD))
                     .rounded_full()
-                    .when(connected, |d| d.active(|s| s.bg(t.surface)))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(if connected {
-                        t.text_strong
-                    } else {
-                        t.text_muted
-                    })
-                    .text_size(crate::system::fs(20.))
-                    .cursor_pointer()
                     .child(crate::ink_border::ink_icon(
-                        "icons/plus.svg",
-                        22.,
-                        22.,
-                        if connected {
-                            t.text_strong
-                        } else {
-                            t.text_muted
-                        },
+                        "icons/plus.svg", 22., 22., if connected { t.text_strong } else { t.text_muted },
                     ))
-                    .on_click(cx.listener(|this, _, _, cx| this.new_tab(cx))),
+                    .when(live && connected, |d| {
+                        d.a11y_button("New session")
+                            .cursor_pointer()
+                            .active(|s| s.bg(t.surface))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if overview {
+                                    if !this.map.interactive() { return; }
+                                    this.map.set_open(false);
+                                }
+                                this.new_tab(cx);
+                            }))
+                    }),
             )
     }
 
-    /// Tab ids left and right of the active one.
+    /// Ignore interleaved slots from other map rows. In particular, a manually
+    /// opened Cloud tab can sit between two windows on the same computer.
+    fn workspace_tabs(&self, origin: u64) -> impl Iterator<Item = u64> + '_ {
+        let workspace = self.tab_workspace(origin);
+        self.tab_order.iter().copied().filter(move |&id| self.tab_workspace(id) == workspace)
+    }
+
     fn tab_neighbors(&self) -> (Option<u64>, Option<u64>) {
-        let i = self
-            .tab_order
-            .iter()
-            .position(|id| *id == self.active_tab)
-            .unwrap_or(0);
-        let prev = i
-            .checked_sub(1)
-            .and_then(|p| self.tab_order.get(p).copied());
-        (prev, self.tab_order.get(i + 1).copied())
+        let mut tabs = self.workspace_tabs(self.active_tab);
+        let mut previous = None;
+        while let Some(id) = tabs.next() {
+            if id == self.active_tab {
+                return (previous, tabs.next());
+            }
+            previous = Some(id);
+        }
+        (None, None)
     }
 
     fn end_swipe(&mut self, cx: &mut Context<Self>) {
@@ -2282,16 +2665,23 @@ impl MobileApp {
     }
 
     fn end_swipe_with(&mut self, allow_new: bool, cx: &mut Context<Self>) {
-        let width = self.content_width();
-        let (prev, next) = self.tab_neighbors();
+        if !self.end_review_pan() {
+            self.cancel_panel_swipe();
+            cx.notify();
+            return;
+        }
+        self.swipe_reads.end_drag();
+        let extent = self.swipe_extent();
+        let (prev, next) = self.swipe_neighbors();
         let now = std::time::Instant::now();
         let offer_new = self.new_session_overscroll_ready(allow_new, next.is_some());
         let mut navigated = offer_new;
         if let crate::swipe::Release::Switch(dir) =
             self.swipe
-                .release(width, prev.is_some(), next.is_some(), now)
+                .release(extent, prev.is_some(), next.is_some(), now)
         {
             if let Some(id) = if dir < 0 { prev } else { next } {
+                self.record_review_page(dir, id);
                 self.focus_tab(id, cx);
                 navigated = true;
             }
@@ -2331,19 +2721,42 @@ impl MobileApp {
         }
         if self.swipe.finger_down() {
             self.swipe.touch_phase(gpui::TouchPhase::Ended);
-            if self.swipe.active {
+            if self.swipe.dragging() {
                 self.end_swipe(cx);
             }
         }
     }
 
     fn swipe_engaged(&self) -> bool {
-        self.swipe.active || self.swipe.finger_down() || self.drawer_pull.is_some()
+        self.swipe.dragging() || self.swipe.finger_down() || self.drawer_pull.is_some()
+            || self.holding_review_slide()
+    }
+
+    fn cancel_panel_swipe(&mut self) {
+        self.pan_origin = None;
+        self.cancel_review_slide();
+        self.end_review_pan();
+        self.swipe_reads.end_drag();
+        self.swipe.touch_phase(gpui::TouchPhase::Cancelled);
+        self.swipe.cancel(self.swipe_extent(), std::time::Instant::now());
     }
 
     /// Both the active viewport and the inert neighbor shield own the same
     /// drag. Crossing their boundary must not lose movement or cancellation.
     fn panel_wheel(&mut self, ev: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) {
+        if self.review_is_empty() && self.drawer_pull.is_none() && !self.pull_opens_drawer(ev.position) {
+            // There is no scroller here. Cancel any fling at lift so the next
+            // tap can immediately show Backlog or leave review.
+            cx.try_global::<crate::platform::PanInput>().and_then(crate::platform::PanInput::free_pan);
+            return;
+        }
+        if self.begin_review_slide(ev, cx) {
+            return;
+        }
+        self.panel_pan(ev, false, cx);
+    }
+
+    fn panel_pan(&mut self, ev: &gpui::ScrollWheelEvent, vertical: bool, cx: &mut Context<Self>) {
         let _perf = crate::perf::span("panel.scroll_input");
         let coasting = self.swipe.touch_phase(ev.touch_phase);
         if ev.touch_phase == gpui::TouchPhase::Started {
@@ -2358,9 +2771,7 @@ impl MobileApp {
             return;
         }
         if ev.touch_phase == gpui::TouchPhase::Cancelled {
-            self.pan_origin = None;
-            self.swipe
-                .cancel(self.content_width(), std::time::Instant::now());
+            self.cancel_panel_swipe();
             cx.notify();
             return;
         }
@@ -2372,25 +2783,44 @@ impl MobileApp {
         }
         let d = ev.delta.pixel_delta(px(20.));
         let was_active = self.swipe.active;
+        let was_dragging = self.swipe.dragging();
         if self
             .swipe
             .feed(f32::from(d.x), f32::from(d.y), std::time::Instant::now())
         {
             // A rightward pan that began on the input line goes straight to
             // the camera (upward is voice).
-            if !was_active && self.swipe.dx > 0. && self.pan_opens_camera(ev.position) {
+            if !vertical && !was_active && self.swipe.dx > 0. && self.pan_opens_camera(ev.position) {
                 self.swipe.restart_spent();
                 self.pan_origin = None;
                 self.open_camera(cx);
                 return;
             }
-            // Left 30% of the screen pulls the session drawer open. The rest
+            // Left 10% of the screen pulls the session drawer open. The rest
             // keeps paging between tabs.
-            if !was_active && self.swipe.dx > 0. && self.pull_opens_drawer(ev.position) {
+            if !vertical && !was_active && self.swipe.dx > 0. && self.pull_opens_drawer(ev.position) {
                 let travel = self.swipe.dx;
                 self.swipe.restart_spent();
                 self.begin_drawer_pull(travel, ev.touch_phase == gpui::TouchPhase::Ended, cx);
                 return;
+            }
+            // Review preserves horizontal control gestures, not tab paging.
+            if !vertical && self.doom_scrolling() {
+                self.swipe.restart_spent();
+                return;
+            }
+        } else if self.swipe.dx != 0. && vertical == self.doom_scrolling() {
+            let (prev, next) = self.swipe_neighbors();
+            if (self.swipe.dx < 0. && next.is_some())
+                || (self.swipe.dx > 0. && prev.is_some()
+                    && (vertical || (!self.pan_opens_camera(ev.position) && !self.pull_opens_drawer(ev.position))))
+            {
+                self.swipe.peek_neighbor();
+            }
+        }
+        if was_dragging || self.swipe.dragging() {
+            if ev.touch_phase != gpui::TouchPhase::Ended {
+                self.prepare_swipe_preview(cx);
             }
             cx.notify();
         }
@@ -2400,7 +2830,7 @@ impl MobileApp {
         }
     }
 
-    /// Chat panel that slides with a horizontal swipe and settles into the neighbor tab.
+    /// Move the chat and its inert neighbor together, leaving the header fixed.
     fn render_chat(
         &mut self,
         t: &Theme,
@@ -2408,11 +2838,12 @@ impl MobileApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.tick_git_summary(cx);
-        let width = self.content_width();
+        let vertical = self.doom_scrolling();
+        let extent = self.swipe_extent();
         let now = std::time::Instant::now();
         // Trackpads without touch phases: a pause ends the gesture.
         // A finger still on the glass decides by lifting, not by pausing.
-        if self.swipe.active
+        if self.swipe.dragging()
             && !self.swipe.finger_down()
             && self
                 .swipe
@@ -2422,10 +2853,10 @@ impl MobileApp {
             self.end_swipe(cx);
         }
         self.settle_idle_drawer_pull(now, window, cx);
-        let (prev, next) = self.tab_neighbors();
+        let (prev, next) = self.swipe_neighbors();
         let (offset, settling) =
             self.swipe
-                .panel_offset(width, prev.is_some(), next.is_some(), now);
+                .panel_offset(extent, prev.is_some(), next.is_some(), now);
         let neighbor = if offset < 0. {
             next
         } else if offset > 0. {
@@ -2433,18 +2864,23 @@ impl MobileApp {
         } else {
             None
         };
+        self.prepare_swipe_preview(cx);
+        self.resume_local_tail_if_following();
+        self.reconcile_pending_prompts();
         let preview = neighbor.and_then(|id| self.render_panel_preview(id, t, window, cx));
-        if settling || self.swipe.active {
+        if settling || self.swipe.dragging() {
             window.request_animation_frame();
         }
-        let inner = self.render_chat_inner(t, window, cx);
-        let new_session_progress = self
-            .account
-            .as_ref()
-            .and_then(|_| self.swipe.new_session_preview(next.is_some()));
+        let slide = self.review_slide_offset(window, cx);
+        let inner = self.empty_review(t, cx).unwrap_or_else(|| {
+            self.render_chat_inner(t, window, cx, !settling && offset == 0. && slide == 0.)
+        });
+        let new_session_progress = self.can_overscroll_to_new_session()
+            .then(|| self.swipe.new_session_preview(next.is_some())).flatten();
         let panels = div()
             .id("chat-swipe")
             .relative()
+            .when(vertical, |d| d.child(self.review_panel_recorder(gpui::point(px(slide), px(offset)))))
             .flex_1()
             .min_h_0()
             .flex()
@@ -2466,7 +2902,8 @@ impl MobileApp {
             .child(
                 div()
                     .relative()
-                    .left(px(offset))
+                    .when(vertical, |d| d.top(px(offset)).left(px(slide)))
+                    .when(!vertical, |d| d.left(px(offset)))
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -2474,22 +2911,29 @@ impl MobileApp {
                     .child(inner),
             )
             .when_some(preview, |d, preview| {
+                let adjacent = if offset < 0. { extent + offset } else { offset - extent };
                 d.child(
                     div()
                         .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(if offset < 0. {
-                            width + offset
-                        } else {
-                            -width + offset
-                        }))
-                        .w(px(width))
+                        .when(vertical, |d| d.top(px(adjacent)).left_0().h_full())
+                        .when(!vertical, |d| d.top_0().bottom_0().left(px(adjacent)))
+                        .w_full()
                         .overflow_hidden()
                         .bg(t.background)
                         .child(preview),
                 )
             })
+            .children(self.review_slide_cue(slide, t))
+            // A moving Jump or Send button can cross under the next tap.
+            // Finish the landing against the *resting* reader, like a new pan.
+            .when(vertical && (settling || slide != 0.), |d| d.child(
+                div().id("review-landing").absolute().inset_0().occlude()
+                    .on_scroll_wheel(cx.listener(|this, event, _, cx| {
+                        this.panel_wheel(event, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_click(cx.listener(Self::review_landing_click)),
+            ))
             .when_some(new_session_progress, |d, progress| {
                 d.child(self.render_new_session_overscroll(progress, t, cx))
             })
@@ -2500,7 +2944,7 @@ impl MobileApp {
             .flex()
             .flex_col()
             .relative()
-            .child(self.render_header(t, cx))
+            .child(self.render_header(self.active_tab, t, window, cx))
             .child(panels)
             .when(self.git_info.open, |d| {
                 d.child(self.render_git_panel(t, cx))
@@ -2513,6 +2957,7 @@ impl MobileApp {
         t: &Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
+        stationary: bool,
     ) -> AnyElement {
         let _perf = crate::perf::span("transcript.build");
         let identity = (self.active_tab, self.session.session_id.clone());
@@ -2520,6 +2965,7 @@ impl MobileApp {
             self.stream_motion.reset();
             self.stream_identity = Some(identity);
         }
+        self.note_local_history_render();
         #[cfg(test)]
         let now = self.stream_test_now.unwrap_or_else(std::time::Instant::now);
         #[cfg(not(test))]
@@ -2551,23 +2997,23 @@ impl MobileApp {
             self.transcript_scroll.scroll_to_bottom();
         }
         let at_bottom = self.follow || max - off < px(56.);
+        let earlier = self.earlier_history_control(t, window, cx);
+        let has_earlier = earlier.is_some();
         let entries = &self.session.transcript;
-        let mut prompt_n = 0;
+        let mut todos = self.todos_for(None, t, window, cx);
         let mut rows = transcript_layout::Rows::default();
+        if let Some(control) = earlier {
+            rows.push(control);
+        }
         #[cfg(test)]
         {
             rows.uncoalesced = self.disable_transcript_coalescing;
         }
         let viewport = self.transcript_scroll.bounds().size.height;
-        // An anchored layout can move far beyond the previous offset (history
-        // attach, jump-to-latest, or a large streamed append). Cull from the
-        // bottom instead, using known suffix heights as a conservative lower
-        // bound. Unknown/new rows count zero, never hiding a visible tail row.
+        // Native layout is authoritative for unknown heights. Window measured
+        // rows from the reader's anchored edge, not the last painted offset.
         let mut geometry = Vec::with_capacity(entries.len());
-        for e in entries {
-            if crate::transcript_notice::is_prompt(e) {
-                prompt_n += 1;
-            }
+        for (e, prompt_n) in transcript_layout::numbered_entries(&self.session) {
             let visible = presentation.rows.get(&e.id);
             let text = visible.map_or(e.text.as_str(), |row| &e.text[..row.text_len]);
             let reasoning = visible.map_or(e.reasoning.as_str(), |row| {
@@ -2577,8 +3023,8 @@ impl MobileApp {
                 transcript_layout::key_visible(
                     self.active_tab,
                     e,
-                    prompt_n,
-                    &self.expanded_tools,
+                    prompt_n.unwrap_or_default(),
+                    &self.expanded_notices,
                     self.content_width(),
                     text,
                     reasoning,
@@ -2587,46 +3033,33 @@ impl MobileApp {
                 transcript_layout::key(
                     self.active_tab,
                     e,
-                    prompt_n,
-                    &self.expanded_tools,
+                    prompt_n.unwrap_or_default(),
+                    &self.expanded_notices,
                     self.content_width(),
                 )
             };
             let key = key
                 .with_window_scale(window.scale_factor())
-                .with_images(self.session.images_for(e.id));
-            geometry.push((key, self.transcript_heights.get(key), px(0.)));
+                .with_media(&self.session, geometry.len());
+            geometry.push(transcript_layout::Geometry {
+                key,
+                prompt: prompt_n,
+                height: todos.height(e.id, self.transcript_heights.get(key)),
+                skip: false,
+            });
         }
-        let mut suffix = px(0.);
-        for (_, height, after) in geometry.iter_mut().rev() {
-            *after = suffix;
-            suffix += height.unwrap_or(px(0.)) + px(14.);
-        }
-        prompt_n = 0;
-        let mut top = Some(px(12.));
+        // 44px touch target plus the flex column's 14px row gap.
+        let top = px(if has_earlier { 70. } else { 12. });
+        self.window_rows(&mut geometry, top, window.viewport_size().height, None);
+        let reader = (!self.follow && (has_earlier || self.stream_motion.prepending()))
+            .then_some(&self.stream_motion);
         #[cfg(test)]
         {
             self.rendered_transcript_rows = 0;
         }
-        for (e, (key, height, after)) in entries.iter().zip(geometry) {
-            if crate::transcript_notice::is_prompt(e) {
-                prompt_n += 1;
-            }
-            let skip = height.is_some_and(|height| {
-                if self.follow {
-                    transcript_layout::before_tail(
-                        after,
-                        window.viewport_size().height
-                            + (window.viewport_size().height * 0.6).max(px(240.)),
-                    )
-                } else {
-                    transcript_layout::offscreen(top, height, off, viewport)
-                }
-            });
-            #[cfg(test)]
-            let skip = skip && !self.disable_transcript_windowing;
-            if skip {
-                rows.hide(height.unwrap());
+        for (index, (e, layout)) in entries.iter().zip(geometry).enumerate() {
+            if layout.skip {
+                rows.hide(layout.height.unwrap());
             } else {
                 let row = div().id(("entry", e.id)).debug_selector({
                     let id = e.id;
@@ -2638,33 +3071,39 @@ impl MobileApp {
                 }
                 let el = self.render_entry(
                     e,
-                    prompt_n,
-                    &self.expanded_tools,
+                    &layout,
+                    &self.expanded_notices,
                     presentation.rows.get(&e.id),
-                    self.session.images_for(e.id),
+                    &self.session,
                     t,
                     cx,
                 );
                 rows.push(
                     transcript_layout::measured_row(
-                        row.relative()
-                            .child(self.feel_hit(crate::gestures::Target::Message(e.id), el))
+                        row.relative().mt(layout.key.top_margin())
+                            .child(self.feel_hit(e.id, el))
                             .into_any_element(),
-                        key,
+                        layout.key,
                         self.transcript_heights.clone(),
                     )
+                    .track_reader(reader)
                     .into_any_element(),
                 );
             }
-            top = top.zip(height).map(|(top, height)| top + height + px(14.));
+            rows.note_prompt(index, &self.session, layout.prompt, layout.height);
+            if let Some(report) = todos.take_after(e.id) {
+                rows.push(report);
+            }
         }
         let notices: Vec<_> = self
             .session
             .notices
             .iter()
-            .map(|notice| self.render_live_notice(notice, &self.expanded_tools, t, cx))
+            .map(|notice| self.render_live_notice(notice, &self.expanded_notices, t, cx))
             .collect();
         if let Some(a) = self.activity() {
+            let (row, timed) = self.render_activity_row(self.active_tab, &self.session, a, t);
+            Self::schedule_activity(self.active_tab, at_bottom && timed, window, cx);
             self.activity_orb
                 .update(cx, |o, cx| o.set_state(orb_state(a), cx));
             // Live notices ("Interrupted") share the activity row's steady
@@ -2680,8 +3119,7 @@ impl MobileApp {
                         .gap(px(14.))
                         .children(notices)
                         .child(
-                            orb_row(activity_shape(a), a, t.text_muted)
-                                .id("transcript-activity")
+                            row.id("transcript-activity")
                                 .debug_selector(|| "transcript-activity".into()),
                         ),
                     self.stream_motion.clone(),
@@ -2694,97 +3132,134 @@ impl MobileApp {
                 rows.push(notice);
             }
         }
-        if let Some(err) = self.session.error_banner.clone() {
+        let queue = self.pending_prompts(self.active_tab, t, cx);
+        let has_queue = queue.is_some();
+        if let Some(queue) = queue {
+            rows.push(queue);
+        }
+        let chat_error = if self.can_review_cloud_account()
+            && self.session.error_banner.as_deref() == Some(jcode_mobile_core::LOGIN_REFRESH_FAILED)
+        {
+            Some("Cloud couldn't refresh the provider login. Tap to choose another model, or sign in again on your computer.".to_owned())
+        } else if self.can_review_cloud_account() {
+            Some("This cloud account is unavailable. Tap to choose a model and account.".to_owned())
+        } else {
+            self.session.error_banner.clone()
+        };
+        let block = chat_error.as_deref().and_then(ProviderBlock::from_detail);
+        let spoken = block.map(|b| format!("{}. {} Dismiss.", ProviderBlock::TITLE, b.detail()));
+        if let Some(err) = chat_error.as_deref() {
             rows.push(
-                banner(&err, t.error, t)
+                banner(err, t.error, t)
                     .id("err")
                     .debug_selector(|| "err".into())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.session.apply_intent(LocalIntent::DismissError);
-                        if matches!(this.session.phase, ConnectionPhase::Failed { .. }) {
-                            this.reconnect(cx);
-                        }
-                        cx.notify()
+                    .when_some(spoken.clone(), |d, label| d.a11y_button(label))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_chat_error(false, window, cx);
                     }))
                     .into_any_element(),
             );
-            if jcode_mobile_core::account_usage::is_rate_limit(&err) {
+            if block.is_none() && jcode_mobile_core::account_usage::is_rate_limit(err) {
                 rows.push(account_router_card(&self.session, t).into_any_element());
             }
         }
-        let empty =
-            entries.is_empty() && self.session.notices.is_empty() && !self.session.is_reasoning
-                && !self.session.error_banner.as_deref().is_some_and(jcode_mobile_core::account_usage::is_rate_limit);
-        if empty && !self.is_local_chat() && !self.home_synced_asked && !cfg!(test) {
-            // The home screen lists live sessions on the user's computers.
-            self.home_synced_asked = true;
-            self.refresh_synced_sessions(cx);
+        // An explicitly chosen repo already has an editor and a destination.
+        // Render its normal transcript (and docked connection status) even
+        // before the first attachment, including a confirmed empty history.
+        let empty = self.session.selected_repo.is_none()
+            && !has_earlier
+            && !has_queue
+            && entries.is_empty()
+            && self.session.notices.is_empty()
+            && !self.session.is_reasoning
+            && if block.is_some() {
+                self.room_for_home_notice(window)
+            } else {
+                !self.session.error_banner.as_deref().is_some_and(jcode_mobile_core::account_usage::is_rate_limit)
+            };
+        if (empty && !self.is_local_chat()) || self.drawer_open
+            || self.screen_width(window) >= ios_system::WIDE_MIN
+        {
+            self.keep_visible_inventory_fresh(cx);
         }
         // An opened session whose history has not arrived is loading, not a new chat.
-        let loading = empty && self.session.phase == ConnectionPhase::Connected && !self.session.history_loaded && !self.is_local_chat();
+        let loading = empty && self.session.phase == ConnectionPhase::Connected
+            && !self.session.history_loaded && self.account.as_ref().is_some_and(direct::is_direct);
         let recent = if empty && !loading && !self.is_local_chat() { self.render_recent_dirs(t, cx) } else { None };
         self.suggestions_shown = recent.is_some();
-        let body = if empty && self.open_resumes && self.open_started.is_some() {
-            loading_screen("Opening session…", t, self.started).into_any_element()
+        let glass = glass::Glass::default();
+        if stationary && inline_html::available() && self.html_unobstructed() {
+            self.html.begin(self.active_tab, &self.transcript_scroll, &glass);
+        }
+        let opening = empty && chat_error.is_none()
+            && (loading || (self.open_resumes && self.open_started.is_some()) || self.opening_local_history());
+        let problem = self.connection_problem(opening, window, cx);
+        if let Some(notice) = problem {
+            notice.schedule("chat-outage", window, cx);
+        }
+        use connection_feedback::{Kind, Notice, OpenSpace, Placement};
+        let space = if empty { self.open_space(window) } else { OpenSpace::Full };
+        let compact = space != OpenSpace::Full;
+        let composer_only = space == OpenSpace::ComposerOnly && chat_error.is_none();
+        let feedback = match problem {
+            // A retained outbox card is real content, even before the first
+            // history arrives. Keep it visible alongside a safe read retry.
+            Some(p) if has_queue && self.is_local_chat() && self.may_retry_read(p) => {
+                rows.push(div().w_full().h(px(48.)).flex_none().flex()
+                    .child(self.connection_panel(p, true, t, cx)).into_any_element());
+                Some(Placement::Panel(p))
+            }
+            Some(p) if !empty || composer_only => Some(Placement::Docked(p)),
+            Some(p) if chat_error.is_none()
+                && (opening || (self.session.session_id.is_some() && recent.is_none()) || self.keyboard_up) => Some(Placement::Panel(p)),
+            // A cached transcript must not jump when progress becomes slow
+            // or the fresh snapshot arrives. Share the same fixed-height row.
+            None if (opening && composer_only) || (!empty && matches!(self.session.phase,
+                ConnectionPhase::Connecting | ConnectionPhase::Provisioning { .. })) => {
+                Some(Placement::Docked(Notice::new(Kind::Connecting, None)))
+            }
+            None if opening && compact => Some(Placement::Opening),
+            _ => None,
+        };
+        let body = if composer_only && feedback.is_some() {
+            div().flex_1().min_h_0().into_any_element()
+        } else if empty && let Some(Placement::Panel(problem)) = feedback {
+            self.connection_panel(problem, compact, t, cx)
+        } else if opening {
+            loading_screen("Opening session…", t, self.started, compact).into_any_element()
         } else if empty {
-            // Desktop's fresh session: the question sits just above the composer,
-            // with recent cloud dirs as quick nav in the space above it.
-            // One scroll surface for the whole start screen, so the session and
-            // directory rows are never clipped mid-row: it grows past the screen
-            // and scrolls with touch drag and fling like any list.
-            div()
-                .id("home-scroll")
-                .debug_selector(|| "home-scroll".into())
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.suggestions_scroll)
-                .child(div()
-                .min_h_full()
-                .flex()
-                .flex_col()
-                .px(px(16.))
-                .pb(px(14.))
-                .gap(px(12.))
-                .pt(px(12.))
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(crate::donut::animated_donut(
-                            88.,
-                            t.text_strong,
-                            self.started,
-                        ))
-                        .child(label(crate::app::version_label(), t.text_muted, 12.)),
-                )
-                .when(recent.is_none(), |d| d.child(div().flex_1()))
-                .children(recent)
+            let home = self.empty_panel(&self.session, recent, t)
                 .when(!self.feel_reconnect_visible(), |d| {
-                    d.child(self.connection_status(t))
+                    d.child(self.connection_status(problem, t))
                 })
-                .when_some(self.session.error_banner.clone(), |d, e| {
+                .when_some(chat_error, |d, e| {
                     d.child(
                         banner(&e, t.error, t)
                             .id("err-empty")
                             .debug_selector(|| "err-empty".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.session.apply_intent(LocalIntent::DismissError);
-                                this.reconnect(cx);
+                            .when_some(spoken, |d, label| d.a11y_button(label))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dismiss_chat_error(true, window, cx);
                             })),
                     )
-                })
-                )
-                .into_any_element()
+                });
+            if self.account.as_ref().is_some_and(direct::is_direct) {
+                div().id("home-scroll").debug_selector(|| "home-scroll".into())
+                    .flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.suggestions_scroll)
+                    .child(home.flex_none()).into_any_element()
+            } else {
+                home.into_any_element()
+            }
         } else {
+            let (column, prompt) = pinned_prompt::transcript(
+                rows, self.active_tab, self.prior_prompt(self.active_tab), &self.transcript_scroll, &glass, t, cx,
+            );
             div()
                 .relative()
                 .flex_1()
                 .min_h_0()
-                .child(
+                .child(glass.scroll(&self.transcript_scroll,
                     div()
                         // Stateful descendants (for example code-pane scroll)
                         // must not reuse another tab's same-sequence row state.
@@ -2794,6 +3269,7 @@ impl MobileApp {
                         // Session paging owns horizontal deltas, including its fling.
                         .restrict_scroll_to_axis()
                         .track_scroll(&self.transcript_scroll)
+                        .on_click(cx.listener(Self::transcript_click))
                         .on_scroll_wheel(cx.listener(
                             |this, ev: &gpui::ScrollWheelEvent, window, cx| {
                                 let _perf = crate::perf::span("transcript.scroll_input");
@@ -2809,6 +3285,9 @@ impl MobileApp {
                                 // release immediately, regardless of listener order
                                 // or how far the streaming animation trails the end.
                                 if delta.y.abs() >= delta.x.abs() {
+                                    if delta.y > px(0.) {
+                                        this.reading_back();
+                                    }
                                     if this.follow && delta.y > px(0.) {
                                         this.stream_motion.release(&this.transcript_scroll);
                                     }
@@ -2822,15 +3301,7 @@ impl MobileApp {
                             },
                         ))
                         .child(stream_motion::stream_motion(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(14.))
-                                .px(px(14.))
-                                .py(px(12.))
-                                .children(rows.finish()),
+                            column,
                             self.transcript_scroll.clone(),
                             self.stream_motion.clone(),
                             self.follow,
@@ -2852,64 +3323,59 @@ impl MobileApp {
                             .absolute()
                             .inset_0()
                         }),
-                )
+                ))
+                .children(prompt)
                 .when_some(transcript_scrollbar(viewport, max, off, t), |d, bar| {
                     d.child(bar)
                 })
-                .when(!at_bottom && max > px(0.), |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left(px(14.))
-                            .right(px(14.))
-                            .bottom(px(8.))
-                            .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .id("jump")
-                                    .debug_selector(|| "jump".into())
-                                    .a11y_button("Jump to latest")
-                                    .relative()
-                                    .min_h(px(44.))
-                                    .max_w_full()
-                                    .min_w_0()
-                                    .px(px(16.))
-                                    .gap(px(8.))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(t.background)
-                                    .child(crate::ink_border::ink_frame(999., t.border_focus))
-                                    .text_color(t.text_strong)
-                                    .cursor_pointer()
-                                    .active(|s| s.bg(t.surface))
-                                    .text_size(crate::system::fs(12.))
-                                    .child(crate::icons::icon(crate::icons::Icon::ArrowDown, px(16.), t.text_strong))
-                                    // The arrow replaces orb_row's spinner here: this
-                                    // overlay has no animation clock or layout easing.
-                                    .child(
-                                        div().min_w_0().truncate().child(self.jump_status_text()),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.stream_motion.reset();
-                                        this.follow = true;
-                                        // The next layout anchors to the current tail.
-                                        cx.notify()
-                                    })),
-                            ),
-                    )
+                .when((!at_bottom && max > px(0.)) || self.local_tail_waiting(), |d| {
+                    let now = sidebar::now_ms();
+                    let (status, next) = self.panel_jump_status(&self.session, now);
+                    let spoken: SharedString = if let Some(next) = next {
+                        // Reuse one wakeup across redraws. GPUI drops this task when
+                        // the pill disappears, changes age, or resumes live status.
+                        window.use_keyed_state(("jump-age", next), cx, |_, cx| {
+                            cx.spawn(async move |clock, cx| {
+                                cx.background_executor().timer(Duration::from_millis(next - now)).await;
+                                let _ = clock.update(cx, |_, cx| cx.notify());
+                            })
+                        });
+                        format!("Jump to {status}").into()
+                    } else {
+                        "Jump to latest".into()
+                    };
+                    d.child(Self::jump_overlay().child(
+                        Self::jump_pill(status, t, &glass)
+                            .id("jump")
+                            .debug_selector(|| "jump".into())
+                            .a11y_button(spoken)
+                            .block_mouse_except_scroll()
+                            .cursor_pointer()
+                            .active(|s| s.opacity(0.7))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stream_motion.reset();
+                                this.follow = true;
+                                // The next layout anchors to the current tail.
+                                cx.notify()
+                            })),
+                    ))
                 })
+                .children(self.render_review_notice(t, &glass, window, cx))
                 .into_any_element()
         };
-        let body = self.feel_transcript(body, t);
+        // Keep double-tap Exit available on a blank review tab too.
+        let body = if empty && self.doom_scrolling() {
+            div().id("review-blank").flex_1().min_h_0().flex().flex_col()
+                .on_click(cx.listener(Self::transcript_click)).child(body).into_any_element()
+        } else { body };
+        let camera = self.render_camera_pane(self.camera_unobstructed(), cx);
+        let body = self.feel_transcript(body, t, !empty && camera.is_none());
         let content = div()
             .flex()
             .flex_col()
             .size_full()
             .when(
-                !empty
+                !empty && feedback.is_none()
                     && !self.feel_reconnect_visible()
                     && !matches!(
                         self.session.phase,
@@ -2921,314 +3387,306 @@ impl MobileApp {
                             .px(px(14.))
                             .py(px(6.))
                             .ink_bottom(t.text_muted)
-                            .child(self.connection_status(t)),
+                            .child(self.connection_status(None, t)),
                     )
                 },
             )
-            .when(!empty, |d| d.children(self.pinned_todos(t, cx)))
-            .child(body)
+            .child(glass.stack(body, todos.pinned, t.background))
             .children(self.render_ask_card(t, window, cx))
-            .children(self.render_camera_pane(self.camera_unobstructed(), cx))
-            .child(self.render_composer(t, window, cx))
+            .children(camera)
+            .child(self.render_composer(feedback, t, window, cx))
+            .children(self.render_connection_advice(feedback, t, &glass))
             .into_any_element();
         self.feel_voice_surface(content, t, cx)
     }
 
-    /// Pinned todo board, the mobile form of the TUI's pinned todo card.
-    /// Source is the server's todo state (phases, lanes, owners, blockers,
-    /// plan, goals); older servers fall back to replaying todo tool calls.
-    ///
-    /// Collapsed: plan intention, `phase 1 ●●● phase 2 ●○` pip header, the
-    /// active item and any ✋ blockers. Expanded: every phase as a section,
-    /// lanes as purple headers with owner chips and per-lane pips.
-    fn pinned_todos(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use jcode_mobile_core::todos::{self, Mark};
-        let fallback;
-        let snapshot = match &self.session.todo_state {
-            Some(s) => s,
-            None => {
-                fallback = todos::from_transcript(&self.session.transcript);
-                &fallback
-            }
-        };
-        let board = todos::board(snapshot);
-        if board.is_empty() {
-            return None;
+    /// The clients share the card. Mobile owns touch, swipe previews, keyboard
+    /// clearance and the placement of a finished report below its reply.
+    fn todos_for(
+        &self,
+        parked: Option<&ParkedTab>,
+        t: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> todo_completion::Placement {
+        use jcode_gpui_components::pinned_todo::{PinnedTodo, Task};
+        use jcode_mobile_core::{jcode_sdk::todo::canonical_todo_status, todos};
+
+        let preview = parked.is_some();
+        let (tab, session) = parked.map_or((self.active_tab, &self.session), |p| (p.id, &p.session));
+        let snapshot = todos::snapshot(session);
+        if snapshot.todos.is_empty() {
+            return Default::default();
         }
-        let c = |r: u8, g: u8, b: u8| -> Hsla {
-            gpui::Rgba {
-                r: r as f32 / 255.,
-                g: g as f32 / 255.,
-                b: b as f32 / 255.,
-                a: 1.,
-            }
-            .into()
-        };
-        let done_c = c(100, 180, 100);
-        let active_c = c(110, 160, 245);
-        let self_c = c(255, 200, 100);
-        let warn_c = c(225, 165, 90);
-        let lane_c = c(190, 165, 235);
-        let meta_c = c(155, 165, 180);
-        let dim_c = c(120, 120, 135);
-        let pip_of = move |m: Mark| match m {
-            Mark::Done => ("●", done_c),
-            Mark::Cancelled => ("✗", c(190, 105, 115)),
-            Mark::SelfActive => ("●", self_c),
-            Mark::Active => ("●", active_c),
-            Mark::Blocked => ("⊘", warn_c),
-            Mark::CompletelyBlocked => ("✋", warn_c),
-            Mark::Open => ("○", c(90, 90, 105)),
-        };
-        let pips = move |items: Vec<&jcode_mobile_core::jcode_sdk::todo::TodoItem>| {
-            div().flex().flex_wrap().items_center().children(items.into_iter().map(move |x| {
-                let (g, col) = pip_of(todos::mark(x));
-                crate::icons::glyph(g, col, 11.)
-            }))
-        };
-        let item_row = move |x: &jcode_mobile_core::jcode_sdk::todo::TodoItem| {
-            let m = todos::mark(x);
-            let (g, gc) = match m {
-                Mark::Done => ("✓", c(105, 190, 125)),
-                Mark::Open => ("○", c(135, 145, 160)),
-                _ => pip_of(m),
-            };
-            let tc = match m {
-                Mark::Done => c(135, 150, 145),
-                Mark::Cancelled => c(145, 130, 135),
-                Mark::Active | Mark::SelfActive => c(170, 190, 220),
-                _ => c(155, 170, 195),
-            };
-            let note = x
-                .requires_user_auth
-                .as_ref()
-                .filter(|_| !m.finished())
-                .map(|b| b.reason.clone())
-                .or_else(|| {
-                    (!x.blocked_by.is_empty() && !m.finished())
-                        .then(|| format!("after {}", x.blocked_by.join(", ")))
-                });
-            div()
-                .flex()
-                .items_start()
-                .gap(px(8.))
-                .min_w_0()
-                .child(label(g, gc, 13.).flex_none().w(px(14.)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            label(x.content.clone(), tc, 13.)
-                                .when(m == Mark::Cancelled, |d| d.line_through()),
-                        )
-                        .when_some(note, |d, n| d.child(label(n, warn_c, 11.))),
-                )
-        };
-        let current = board.current_phase();
-        let staged = board.staged();
-        let total = board.items().count();
-        let done = board.items().filter(|x| todos::mark(x).finished()).count();
-        let all_done = done == total;
-        let expanded = self.todos_expanded;
-
-        // Header pips, labelled per phase like the TUI (`phase 1 ●●●  phase 2 ●○`).
-        let header_pips = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(10.))
-            .gap_y(px(2.))
-            .flex_1()
-            .min_w_0()
-            .children(board.phases.iter().enumerate().map(|(i, p)| {
-                let lc = if Some(i) == current {
-                    active_c
-                } else if p.done() {
-                    done_c
-                } else {
-                    dim_c
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .when_some(p.number.filter(|_| staged), |d, n| {
-                        d.child(label(format!("{n}"), lc, 11.))
-                    })
-                    .child(pips(p.items().collect()))
-            }));
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .min_w_0()
-            .child(header_pips)
-            .child(label(if all_done { "done".to_string() } else { format!("{done}/{total}") }, if all_done { done_c } else { meta_c }, 12.).flex_none())
-            .child(crate::icons::glyph(if expanded { "▴" } else { "▾" }, meta_c, 12.));
-        let intention = board.intention.clone().or(board.title.clone());
-        let blockers: Vec<_> = board.blockers().map(|(x, r)| format!("Blocked: {}: {r}", x.content)).collect();
-
-        let lane_view = |lane: &todos::Lane, named: bool| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .when(named, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .child(
-                                label(
-                                    lane.name.clone().unwrap_or_else(|| "other".into()),
-                                    lane_c,
-                                    12.,
-                                )
-                                .font_weight(gpui::FontWeight::BOLD),
-                            )
-                            .when_some(lane.owner.clone(), |d, o| {
-                                d.child(
-                                    div()
-                                        .px(px(5.))
-                                        .rounded(px(4.))
-                                        .ink_border(4., t.text_muted)
-                                        .child(label(o, meta_c, 10.)),
-                                )
-                            })
-                            .child(pips(lane.items.iter().collect())),
-                    )
-                })
-                .children(lane.items.iter().map(|x| item_row(x)))
-        };
-        let body = if expanded {
-            div()
-                .id("todo-list")
-                .max_h(px(360.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .pt(px(8.))
-                .children(board.phases.iter().enumerate().map(|(i, p)| {
-                    let named = p.lanes.iter().any(|l| l.name.is_some());
-                    let n_done = p.items().filter(|x| todos::mark(x).finished()).count();
-                    let n = p.items().count();
-                    let lc = if Some(i) == current { active_c } else if p.done() { done_c } else { dim_c };
-                    div().flex().flex_col().gap(px(6.))
-                        .when_some(p.number.filter(|_| staged), |d, num| d.child(
-                            div().flex().items_center().gap(px(8.)).pb(px(2.)).ink_bottom(t.text_muted)
-                                .child(label(format!("Phase {num}"), lc, 12.).font_weight(gpui::FontWeight::BOLD))
-                                .child(if p.done() { crate::icons::glyph("✓", lc, 11.) } else { label(format!("{n_done}/{n}"), lc, 11.).into_any_element() })
-                                .when(Some(i) == current, |d| d.child(label("current", active_c, 10.)))))
-                        .children(p.lanes.iter().map(|l| lane_view(l, named)))
-                }))
-                .children(board.goals.iter().map(|(g, f)| {
-                    label(
-                        format!(
-                            "{}↻ {f}",
-                            g.as_ref().map(|g| format!("{g} · ")).unwrap_or_default()
-                        ),
-                        meta_c,
-                        11.,
-                    )
-                }))
-                .into_any_element()
+        // Swipe previews belong to the parked tab, not the active tab. Never
+        // combine a transcript replay with a computer's window counts.
+        let progress = session.todo_state.as_ref()
+            .and_then(|_| self.computer_session(tab)?.todo_progress());
+        let completion = todo_completion::finished(&snapshot, progress);
+        let finished = completion.is_some();
+        let expanded = if finished {
+            self.expanded_completion == Some(tab)
         } else {
-            div()
-                .pt(px(6.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .children(board.focus().map(|x| {
-                    let lane = board
-                        .phases
-                        .iter()
-                        .flat_map(|p| &p.lanes)
-                        .find(|l| l.items.iter().any(|i| i.id == x.id))
-                        .and_then(|l| l.name.clone());
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .when_some(lane, |d, l| d.child(label(l, lane_c, 11.)))
-                        .child(item_row(x))
-                }))
-                .into_any_element()
+            parked.map_or(self.todos_expanded, |p| p.todos_expanded)
         };
-        Some(
-            div()
-                .id("pinned-todos")
-                .debug_selector(|| "pinned-todos".into())
-                .a11y_button("Todo list")
-                .mx(px(14.))
-                .my(px(6.))
-                .px(px(12.))
-                .py(px(9.))
-                .rounded(px(12.))
-                .ink_border(12., t.text_muted)
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.todos_expanded = !this.todos_expanded;
-                    cx.notify();
-                }))
-                .when_some(intention, |d, i| {
-                    d.child(label(i, meta_c, 11.).w_full().min_w_0().truncate().pb(px(4.)))
-                })
-                .child(header)
-                .when(!all_done || expanded, |d| d.child(body))
-                .children(
-                    blockers
-                        .into_iter()
-                        .map(|b| label(b, warn_c, 11.).pt(px(4.))),
-                )
-                .into_any_element(),
-        )
+        let height = self.device.map_or(f32::from(window.viewport_size().height), |(_, h)| h);
+        let top = if self.device.is_some() { self.safe.top } else { f32::from(window.window_insets().safe_area.top) };
+        let available = height - self.inset_anim.unwrap_or_default() - top;
+        // Budget the tab strip, editor and at least one readable pending row.
+        // A tap on the compact card dismisses the keyboard before expanding.
+        let inline = !finished && self.keyboard_up && available < 180. + f32::from(crate::system::fs(130.));
+        let id = match (preview, finished) {
+            (true, true) => "preview-todo-completion",
+            (false, true) => "todo-completion",
+            (true, false) => "preview-pinned-todos",
+            (false, false) => "pinned-todos",
+        };
+        let card = div().id(id).debug_selector(move || id.into()).min_w_0().flex_none()
+            .when(!finished, |d| d.bg(t.surface.opacity(0.30)))
+            .when(!preview, |d| {
+                let description = if finished { "Completed todos" } else { "Todo list" };
+                d.a11y_button(description).cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if this.active_tab != tab { return; }
+                        if inline { this.blur_on_render = true; }
+                        if finished {
+                            this.expanded_completion = (!expanded).then_some(tab);
+                        } else {
+                            this.todos_expanded = inline || !this.todos_expanded;
+                        }
+                        cx.notify();
+                    }))
+            });
+        if let Some(completion) = &completion && !expanded {
+            let title = snapshot.plan.title.as_deref().or(session.session_title.as_deref());
+            let compact = todo_completion::summary(title, completion, session.todo_finished_at_ms, t);
+            let report = card.min_h(px(44.)).py(px(4.))
+                .when(session.transcript.is_empty(), |d| d.mx(px(14.)))
+                .child(compact).into_any_element();
+            return todo_completion::Placement::completed(&session.transcript, report);
+        }
+        let tasks: Vec<_> = snapshot.todos.iter()
+            .map(|item| Task {
+                text: &item.content,
+                status: canonical_todo_status(&item.status).unwrap_or("pending"),
+                phase: item.stage,
+                lane: item.group.as_deref(),
+                owner: item.assigned_to.as_deref().or(item.lane_owner.as_deref()),
+                auth: item.requires_user_auth.as_ref().map(|auth| auth.reason.as_str()),
+                waiting: !item.waiting_on.is_empty(),
+                waiting_reason: item.waiting_reason.as_deref(),
+                blocked_by: &item.blocked_by,
+            })
+            .collect();
+        let plan = &snapshot.plan;
+        let view = PinnedTodo {
+            title: plan.title.as_deref(),
+            intention: plan.user_intention.as_deref(),
+            understanding: plan.understands_user_intent.map(|state| state.as_str()),
+            tasks: &tasks,
+            expanded,
+            dark: t.background.l < 0.5,
+            font_size: crate::system::fs,
+        };
+        if inline {
+            return todo_completion::Placement::pinned(
+                card.mx(px(14.)).my(px(2.)).px(px(10.)).h(px(44.))
+                    .flex().items_center().rounded(px(10.)).ink_border(10., t.text_muted)
+                    .child(view.render_inline_with(t, progress)).into_any_element(),
+            );
+        }
+        let margin = px(14.);
+        let padding = px(12.);
+        // A percentage inside the scroll view can reflow the heading and
+        // status when a neighbor mounts. Measure against the full chat column
+        // even when only a slice is visible. Inline reports use their row.
+        let width = (px(self.content_width()) - (margin + padding) * 2.).max(px(1.));
+        let body = view.render_with_progress(t, progress).when(!finished, |d| d.w(width)).when(expanded, |d| {
+            d.children(snapshot.goals.iter().filter_map(|goal| {
+                let note = goal.feedback_loop.as_deref()?.trim();
+                let lane = goal.group.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let prefix = lane.map(|name| format!("{name} · ")).unwrap_or_default();
+                (!note.is_empty()).then(|| label(format!("{prefix}↻ {note}"), t.text_secondary, 11.))
+            }))
+        });
+        // A preview must show the same part of a tall board without mutating
+        // its scroll geometry or taking over a horizontal panel gesture.
+        let scroll = if let Some(p) = parked {
+            let preview = ScrollHandle::new();
+            preview.set_offset(p.todo_scroll.offset());
+            preview
+        } else {
+            self.todo_scroll.clone()
+        };
+        let card = card
+            .when(!finished || session.transcript.is_empty(), |d| d.mx(margin))
+            .my(px(6.))
+            .px(padding)
+            .py(px(9.))
+            .rounded(px(12.))
+            .ink_border(12., t.text_muted)
+            .child(div()
+                .id(("todo-list", tab))
+                .w_full().min_w_0()
+                .max_h(px((available * 0.55).clamp(44., 420.)))
+                .overflow_y_scroll().restrict_scroll_to_axis().track_scroll(&scroll)
+                .child(body))
+            .into_any_element();
+        if finished {
+            todo_completion::Placement::completed(&session.transcript, card)
+        } else {
+            todo_completion::Placement::pinned(card)
+        }
     }
 
-    /// Provisioning/connecting line shown on an empty session.
+    /// Leave room for the fixed home illustration, the scaled title and
+    /// explanation, and a multi-line draft. Otherwise the notice itself is
+    /// scrollable transcript content, even before any history has arrived.
+    fn room_for_home_notice(&self, window: &Window) -> bool {
+        // 160pt illustration and gutters, seven notice lines, six editor
+        // lines, then the repository and route rows.
+        self.chat_height(window) >= 160. + 15. * f32::from(crate::system::fs(20.))
+    }
+
+    /// Both focused and parked chats use the same home layout. The live
+    /// panel alone owns reconnect gestures and dismissible banners.
+    fn empty_panel(&self, session: &SessionState, recent: Option<AnyElement>, t: &Theme) -> gpui::Div {
+        const GUTTER: f32 = 16.;
+        let login = self.account.as_ref().filter(|_| !self.session_is_local_chat(session))
+            .map(account_profile::login_label);
+        let version = version_label();
+        let size = version_size(version, self.content_width() - 2. * GUTTER);
+        div()
+            .flex_1().min_h_0().flex().flex_col()
+            .px(px(GUTTER)).pb(px(14.)).gap(px(12.)).pt(px(12.))
+            .child(
+                div().flex_none().flex().flex_col().items_center().gap(px(6.))
+                    .child(crate::donut::animated_donut(88., t.text_strong, self.started))
+                    .child(div()
+                        .debug_selector(|| "version-label".into())
+                        .text_size(size)
+                        .text_color(t.text_secondary)
+                        .max_w_full()
+                        .whitespace_nowrap()
+                        .text_center()
+                        .child(version))
+                    .when_some(login, |d, login| d.child(
+                        label(login.clone(), t.text_secondary, 12.)
+                            .id("home-login")
+                            .debug_selector(|| "home-login".into())
+                            .role(gpui::Role::Label).aria_label(login)
+                            .max_w_full().min_w_0().truncate().text_center(),
+                    )),
+            )
+            .when(recent.is_none(), |d| d.child(div().flex_1()))
+            .children(recent)
+    }
+
+    /// The same diagnosis applies to an empty session and a loaded chat.
     fn connection_status_text(&self) -> Option<String> {
-        Self::connection_status_text_for(&self.session)
+        self.connection_status_text_for(self.active_tab, &self.session)
     }
 
-    fn connection_status_text_for(session: &SessionState) -> Option<String> {
-        Some(match &session.phase {
-            ConnectionPhase::Failed { .. } => return None,
-            ConnectionPhase::Connected if session.history_loaded => return None,
-            ConnectionPhase::Connected => "Loading conversation…".to_string(),
-            ConnectionPhase::Connecting => "Connecting…".to_string(),
-            ConnectionPhase::Provisioning { message } => message.clone(),
-            ConnectionPhase::Reconnecting { attempt } => format!("Reconnecting ({attempt})…"),
-            ConnectionPhase::Disconnected => "Disconnected".into(),
-        })
+    fn connection_status_text_for(&self, tab: u64, session: &SessionState) -> Option<String> {
+        let issue = self.link_notice(tab, session)?;
+        if issue.kind == connection_feedback::Kind::Connecting {
+            return Some(match &session.phase {
+                ConnectionPhase::Provisioning { message } => message.clone(),
+                _ if self.account.as_ref().is_some_and(direct::is_direct) => "Connecting to your computer…".into(),
+                _ => "Connecting to Jcode Cloud…".into(),
+            });
+        }
+        Some(issue.title())
     }
 
-    fn connection_status(&self, t: &Theme) -> AnyElement {
-        let Some(text) = self.connection_status_text() else {
+    fn connection_status(&self, problem: Option<connection_feedback::Notice>, t: &Theme) -> AnyElement {
+        let (row, text) = if let Some(issue) = problem {
+            (label(issue.title(), issue.color(t), 12.).text_center(), issue.spoken())
+        } else if let Some(text) = self.connection_status_text() {
+            (orb_row(text.clone(), t.text_muted), text)
+        } else {
             return div().into_any_element();
         };
-        orb_row(crate::ink::Shape::Kernel, text, t.text_muted)
-            .id("connection-status")
+        row.id("connection-status")
             .debug_selector(|| "connection-status".into())
+            .role(gpui::Role::Status).aria_label(text)
             .into_any_element()
     }
 
     fn activity(&self) -> Option<&'static str> {
-        Self::activity_for(&self.session)
+        self.panel_activity(&self.session)
     }
 
-    /// Same activity precedence and tool headline as the transcript rows.
-    /// Keep this purely data driven so a settled pill never schedules a frame.
+    fn panel_activity(&self, session: &SessionState) -> Option<&'static str> {
+        // Both visible review panels passed the live readiness check. A
+        // computer seed can still have its original processing flag until
+        // its own poll arrives. Keep ordinary panels and the map unchanged.
+        if self.doom_scrolling() && !self.map.visible() {
+            return None;
+        }
+        Self::activity_for(session)
+    }
+
+    fn jump_overlay() -> gpui::Div {
+        div().absolute().left(px(14.)).right(px(14.)).bottom_0().flex().justify_center()
+    }
+
+    /// Floating transcript feedback shares a single face. Hit targets and
+    /// backdrop measurements belong to the caller, not the pill's text.
+    fn glass_pill(t: &Theme) -> gpui::Div {
+        div().relative().min_w_0().max_w_full().min_h(px(26.))
+            .px(px(10.)).py(px(4.)).gap(px(5.)).rounded_full()
+            .flex().items_center().bg(glass::pill(t.surface)).shadow_sm()
+            .child(crate::ink_border::ink_frame(999., t.border_focus.opacity(0.8)))
+            .text_color(t.text_strong).text_size(crate::system::fs(11.))
+            .line_height(crate::system::fs(16.))
+    }
+
+    fn jump_pill(status: String, t: &Theme, glass: &glass::Glass) -> gpui::Div {
+        // Bias the visible face down, leaving the extra hit area above it
+        // rather than extending it into the Git controls or composer.
+        div()
+            .min_h(px(44.)).max_w_full().min_w_0()
+            .flex().items_end().justify_center().pb(px(4.))
+            .child(
+                Self::glass_pill(t)
+                    .debug_selector(|| "jump-face".into())
+                    .child(glass.jump_face())
+                    .child(div().flex_none().child("↓"))
+                    .child(div().min_w_0().truncate().child(status)),
+            )
+    }
+
+    #[cfg(test)]
     fn jump_status_text(&self) -> String {
-        match self.activity() {
+        self.jump_status_text_for(&self.session)
+    }
+
+    fn jump_status_text_for(&self, session: &SessionState) -> String {
+        self.panel_jump_status(session, sidebar::now_ms()).0
+    }
+
+    /// Preview panels share the label but never start timers.
+    fn panel_jump_status(&self, session: &SessionState, now: u64) -> (String, Option<u64>) {
+        Self::jump_label(session, now, self.panel_activity(session))
+    }
+
+    #[cfg(test)]
+    fn jump_status_at(session: &SessionState, now: u64) -> (String, Option<u64>) {
+        Self::jump_label(session, now, Self::activity_for(session))
+    }
+
+    fn jump_label(session: &SessionState, now: u64, activity: Option<&str>) -> (String, Option<u64>) {
+        let status = match activity {
+            None if let Some(end) = session.turn_finished_at_ms.filter(|&ms| ms > 0 && ms <= now) => {
+                let (age, next) = sidebar::time_ago_and_next(end, now);
+                return (format!("Latest · {age}"), Some(next));
+            }
             None => "Latest".into(),
             Some("thinking") => "Thinking".into(),
             Some("running tools") => {
-                let call = self.session.transcript.last().and_then(|entry| {
+                let call = session.transcript.last().and_then(|entry| {
                     entry.tool_calls.iter().find(|call| {
                         matches!(
                             call.status,
@@ -3237,7 +3695,7 @@ impl MobileApp {
                     })
                 });
                 match call {
-                    Some(call) => match crate::tool_summary::cached_headline(&call.input) {
+                    Some(call) => match crate::tool_summary::call_headline(call) {
                         Some(description) => format!("{} · {description}", call.name),
                         None => call.name.clone(),
                     },
@@ -3246,7 +3704,8 @@ impl MobileApp {
             }
             Some("responding") => "Responding".into(),
             Some(_) => "Working".into(),
-        }
+        };
+        (status, None)
     }
 
     fn activity_for(session: &SessionState) -> Option<&'static str> {
@@ -3280,10 +3739,10 @@ impl MobileApp {
     fn render_entry(
         &self,
         e: &TranscriptEntry,
-        prompt_n: usize,
-        expanded_tools: &std::collections::HashSet<String>,
+        layout: &transcript_layout::Geometry,
+        expanded_notices: &std::collections::HashSet<String>,
         visible: Option<&stream_presentation::Row>,
-        images: &[jcode_mobile_core::SessionImage],
+        session: &SessionState,
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3293,19 +3752,22 @@ impl MobileApp {
                 notice,
                 format!("notice-{}", e.id),
                 crate::transcript_notice::expansion_key(e.id),
-                expanded_tools,
-                images,
+                expanded_notices,
+                session.images_for(e.id),
                 t,
                 cx,
             );
         }
-        self.render_regular_entry(e, prompt_n, expanded_tools, visible, images, t, cx)
+        if layout.key.photo_caption {
+            return crate::markdown::render_illustrated(&e.text, t, None, vec![]);
+        }
+        self.render_regular_entry(e, layout, visible, session, t, cx)
     }
 
     fn render_live_notice(
         &self,
         notice: &jcode_mobile_core::session::Notice,
-        expanded_tools: &std::collections::HashSet<String>,
+        expanded_notices: &std::collections::HashSet<String>,
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3318,7 +3780,7 @@ impl MobileApp {
                     ),
                     detail: &notice.message,
                     glyph: "·",
-                    initially_expanded: false,
+                    swarm: false,
                 }
             });
         if notice.kind == jcode_mobile_core::session::NoticeKind::Compaction {
@@ -3331,7 +3793,7 @@ impl MobileApp {
             parsed,
             format!("live-notice-{}", notice.id),
             format!("live-notice:{}", notice.id),
-            expanded_tools,
+            expanded_notices,
             &[],
             t,
             cx,
@@ -3343,13 +3805,14 @@ impl MobileApp {
         notice: crate::transcript_notice::Notice<'_>,
         id: String,
         key: String,
-        expanded_tools: &std::collections::HashSet<String>,
+        expanded_notices: &std::collections::HashSet<String>,
         images: &[jcode_mobile_core::SessionImage],
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let expanded = notice.initially_expanded ^ expanded_tools.contains(&key);
-        let token_label = crate::transcript_notice::token_badge(notice.estimated_tokens());
+        let expandable = !notice.swarm;
+        let expanded = expandable && expanded_notices.contains(&key);
+        let (token_label, token_color) = notice.badge(t);
         let header_id = id.clone();
         let selector = |part: &str| {
             if let Some(n) = id.strip_prefix("notice-") {
@@ -3376,88 +3839,133 @@ impl MobileApp {
                     .min_w_0()
                     .items_center()
                     .gap(px(6.))
-                    .cursor_pointer()
                     .text_size(crate::system::fs(12.))
                     .text_color(t.text_secondary)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .when(expandable, |row| row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.stream_motion.release(&this.transcript_scroll);
                         this.follow = false;
-                        if !this.expanded_tools.remove(&key) {
-                            this.expanded_tools.insert(key.clone());
+                        if !this.expanded_notices.remove(&key) {
+                            this.expanded_notices.insert(key.clone());
                         }
                         haptics::play(Haptic::Selection);
                         cx.notify();
-                    }))
-                    .child(crate::icons::glyph(notice.glyph, t.text_muted, 13.))
-                    .child(div().flex_1().min_w_0().w_full().min_w_0().truncate().debug_selector({ let id = id.clone(); move || format!("{id}-summary") }).child(notice.title))
-                    .child(div().flex_none().text_color(t.text_muted)
-                        .debug_selector(move || tokens_id.clone())
-                        .child(token_label))
-                    .child(crate::icons::glyph(if expanded { "▴" } else { "▾" }, t.text_muted, 13.)))
-                // Images remain available even when the machine text is collapsed.
-                .children(self.render_prompt_photos(images, t, cx)
-                    .map(|photos| photos.debug_selector(move || images_id.clone())))
-                .when(expanded, |d| d.child(div()
-                    .debug_selector(move || detail_id.clone())
-                    .pl(px(12.)).border_l_1().border_color(t.border_focus)
-                    .child(crate::markdown::render(notice.detail, t))))
-                .into_any_element()
+                    })))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(t.text_muted)
+                            .child(notice.glyph),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("{id}-summary")
+                            })
+                            .child(notice.title),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(token_color)
+                            .debug_selector(move || tokens_id.clone())
+                            .child(token_label),
+                    )
+                    .when(expandable, |row| row.child(
+                        div()
+                            .flex_none()
+                            .text_color(t.text_muted)
+                            .child(if expanded { "▴" } else { "▾" }),
+                    )),
+            )
+            // Images remain available even when the machine text is collapsed.
+            .children(
+                self.render_prompt_photos(images, t, cx)
+                    .map(|photos| photos.debug_selector(move || images_id.clone())),
+            )
+            .when(expanded, |d| {
+                d.child(
+                    div()
+                        .debug_selector(move || detail_id.clone())
+                        .pl(px(13.))
+                        .ink_left(t.border_focus)
+                        .child(crate::markdown::render(notice.detail, t, crate::markdown::Source::Notice)),
+                )
+            })
+            .into_any_element();
+    }
+
+    /// A queue position isn't a delivered turn. Keep its label until the real
+    /// receipt arrives, but use the transcript's own text, gutter and photos.
+    fn pending_card(
+        position: impl Into<Option<usize>>,
+        stage: &'static str,
+        text: &str,
+        photos: Option<gpui::Div>,
+        t: &Theme,
+    ) -> gpui::Div {
+        use unicode_segmentation::UnicodeSegmentation;
+        let text = jcode_mobile_core::session::user_prompt_text(text).unwrap_or_default().trim();
+        let text = match text.grapheme_indices(true).nth(256) {
+            Some((end, _)) => format!("{}…", &text[..end]),
+            None => text.to_owned(),
+        };
+        pinned_prompt::card(position.into(), Some(stage), text, photos, t).flex_none().min_w_0()
     }
 
     fn render_regular_entry(
         &self,
         e: &TranscriptEntry,
-        prompt_n: usize,
-        expanded_tools: &std::collections::HashSet<String>,
+        layout: &transcript_layout::Geometry,
         visible: Option<&stream_presentation::Row>,
-        images: &[jcode_mobile_core::SessionImage],
+        session: &SessionState,
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let prompt_n = layout.prompt;
+        let images = session.images_for(e.id);
         match e.role {
-            // Desktop prompt: round number badge beside a USER_BG card.
-            Role::User => {
-                let bg = Theme::prompt_background(0);
-                let badge_w =
-                    crate::system::fs((prompt_n.to_string().len() as f32 * 7. + 8.).max(20.));
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(6.))
-                    .when(e.is_queued, |d| d.opacity(0.6))
-                    .child(
-                        div()
-                            .flex_none()
-                            .mt(px(4.))
-                            .w(badge_w)
-                            .h(crate::system::fs(20.))
-                            .rounded_full()
-                            .bg(bg)
-                            .text_center()
-                            .text_size(crate::system::fs(10.))
-                            .line_height(crate::system::fs(20.))
-                            .text_color(t.text_secondary)
-                            .child(prompt_n.to_string()),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_shrink_1()
-                            .px(px(8.))
-                            .py(px(4.))
-                            .rounded(px(8.))
-                            .bg(bg)
-                            .text_size(crate::system::fs(13.5))
-                            .line_height(crate::system::fs(21.))
-                            .text_color(t.text_strong)
-                            .children(self.render_prompt_photos(images, t, cx))
-                            .child(e.text.clone()),
-                    )
-                    .into_any_element()
+            Role::User if e.is_queued => {
+                let id = e.id;
+                let active = std::ptr::eq(session, &self.session);
+                let rejected = session.rejection(id);
+                let ready = active && self.cloud_swipe_ready(id);
+                let stage = if rejected.is_some() { "Not sent" }
+                    else if session.interrupt_unconfirmed(id) { "Delivery unconfirmed" }
+                    else if session.recalling_interrupt(id) { "Taking back…" }
+                    else if ready || !active { "Queued" } else { "Submitted" };
+                Self::pending_card(
+                    prompt_n,
+                    stage, &e.text, self.render_prompt_photos(images, t, cx), t,
+                )
+                .debug_selector(move || format!("cloud-queued-{id}"))
+                .when_some(rejected, |row, reason| {
+                    row.child(self.edit_rejected_prompt(id, reason, active, t, cx))
+                })
+                .when(ready, |row| self.swipe_to_recall(row, queue_swipe::Source::Cloud(id), t, cx))
+                .into_any_element()
             }
-            Role::System => label(e.text.clone(), t.text_muted, 12.).into_any_element(),
+            Role::User => pinned_prompt::card(
+                prompt_n,
+                None,
+                pinned_prompt::caption(&e.text, images)
+                    .map_or_else(|| e.text.trim().to_owned(), |text| text.into_owned()),
+                self.render_prompt_photos(images, t, cx),
+                t,
+            )
+            .into_any_element(),
+            Role::System | Role::Swarm => label(e.text.clone(), t.text_muted, 12.).into_any_element(),
             Role::Assistant => {
-                let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(6.));
+                let mut col = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(transcript_layout::TOOL_GAP));
                 let reasoning = visible.map_or(e.reasoning.as_str(), |row| {
                     &e.reasoning[..row.reasoning_len]
                 });
@@ -3472,14 +3980,16 @@ impl MobileApp {
                         None => crate::markdown::render_reasoning(reasoning, t),
                     });
                 }
-                for call in &e.tool_calls {
-                    col = col.child(self.tool_line(call, expanded_tools, t, cx));
-                }
-                col = col.children(self.render_assistant_photos(images, t, cx));
-                if !text.is_empty() {
+                col = col.children(self.tool_rows(layout.key, &e.tool_calls, t));
+                if !images.is_empty() {
+                    let photos = self.render_assistant_photos(images, t, cx);
+                    col = col.child(crate::markdown::render_illustrated(
+                        text, t, visible.map(|row| row.text_fade), photos,
+                    ));
+                } else if !text.is_empty() {
                     let body = match visible {
                         Some(row) => crate::markdown::render_streaming(text, t, row.text_fade),
-                        None => crate::markdown::render(text, t),
+                        None => crate::markdown::render(text, t, crate::markdown::Source::Reply),
                     };
                     col = col.child(div().pt(px(4.)).child(body));
                 }
@@ -3488,105 +3998,75 @@ impl MobileApp {
         }
     }
 
-    /// Desktop/TUI tool row: `✓ name · headline`, tap to expand output.
-    fn tool_line(
-        &self,
-        call: &jcode_mobile_core::ToolCall,
-        expanded_tools: &std::collections::HashSet<String>,
-        t: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let expanded = expanded_tools.contains(&call.id);
+    /// Inert tool history. The headline yields to changes and output tokens, and
+    /// the trailing column stays aligned even when there's no headline.
+    fn tool_line(&self, call: &jcode_mobile_core::ToolCall, t: &Theme) -> AnyElement {
         let (glyph, color) = match &call.status {
             ToolStatus::StreamingInput | ToolStatus::Running => ("", t.warning),
             ToolStatus::Unknown => ("·", t.text_muted),
             ToolStatus::Succeeded => ("✓", t.ok),
             ToolStatus::Failed(_) => ("✗", t.error),
         };
-        let headline = crate::tool_summary::cached_headline(&call.input).unwrap_or_default();
-        let id = call.id.clone();
+        let headline = crate::tool_summary::call_headline(call);
         div()
-            .id(SharedString::from(format!("tool-{}", call.id)))
             .debug_selector({
                 let id = call.id.clone();
                 move || format!("tool-{id}")
             })
             .flex()
-            .flex_col()
             .w_full()
             .min_w_0()
-            .overflow_hidden()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                // Opening output is a reading action, not new streamed content.
-                // Keep the shared tool header in view while reading output.
-                this.stream_motion.release(&this.transcript_scroll);
-                this.follow = false;
-                if !this.expanded_tools.remove(&id) {
-                    this.expanded_tools.insert(id.clone());
-                }
-                haptics::play(Haptic::Selection);
-                cx.notify()
-            }))
+            .flex_none()
+            .h(transcript_layout::tool_header_height())
+            .line_height(transcript_layout::tool_header_height())
+            .items_center()
+            .gap(px(6.))
+            .text_size(crate::system::fs(12.))
+            .child(div().flex_none().text_color(color).child(glyph))
             .child(
-                div()
-                    .debug_selector({
-                        let id = call.id.clone();
-                        move || format!("tool-header-{id}")
-                    })
-                    .flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(crate::system::fs(12.))
-                    .child(match &call.status {
-                        ToolStatus::StreamingInput | ToolStatus::Running => crate::icons::spinner(self.spinner_step, 14., color).into_any_element(),
-                        _ => crate::icons::glyph(glyph, color, 12.),
-                    })
-                    .child(div().flex_none().text_color(t.text).child(crate::labels::clip(&call.name, 18)))
-                    .when(!headline.is_empty(), |d| {
-                        d.child(div().flex_none().text_color(t.text_muted).child("·"))
-                            .child(div().flex_1().min_w_0().w_full().min_w_0().truncate().text_color(t.text_secondary).child(headline))
-                    }),
+                div().min_w_0().max_w(px(104.)).truncate()
+                    .text_color(t.text).child(call.name.clone()),
             )
-            .when(expanded, |d| {
-                let failure = match &call.status {
-                    ToolStatus::Failed(message) => Some(message.as_str()),
-                    _ => None,
-                };
-                let body =
-                    crate::tool_output::body(&call.output, failure, &call.input).into_owned();
-                d.child(
-                    div()
-                        .mt(px(4.))
-                        .ml(px(6.))
-                        .pl(px(10.))
-                        .py(px(4.))
-                        .border_l_1()
-                        .border_color(t.border_focus)
-                        .text_size(crate::system::fs(11.))
-                        .text_color(t.text_secondary)
-                        .child(body),
-                )
-            })
+            .child(
+                div().flex_1().min_w_0().truncate().text_color(t.text_secondary)
+                    .when_some(headline, |d, text| d.debug_selector({
+                        let id = call.id.clone();
+                        move || format!("tool-headline-{id}")
+                    }).child(format!("· {text}"))),
+            )
+            .children(tool_changes::metrics(call, t, self.content_width()))
             .into_any_element()
     }
 
-    /// Phone composer: 44pt actions inside a 22px-radius focused outline,
-    /// then desktop's pill row: model, effort, `Provider · Auth` on the left,
-    /// the machine chip on the right.
+    fn usable_height(&self, window: &Window) -> f32 {
+        let height = self.device.map_or(f32::from(window.viewport_size().height), |(_, h)| h);
+        let (top, base) = if self.device.is_some() {
+            (self.safe.top, self.safe.bottom)
+        } else {
+            let safe = window.window_insets().safe_area;
+            (f32::from(safe.top), f32::from(safe.bottom))
+        };
+        (height - top - base - self.kb_lift).max(0.)
+    }
+
+    fn chat_height(&self, window: &Window) -> f32 {
+        (self.usable_height(window) - 48.).max(0.)
+    }
+
+    /// Phone editor with session-specific route and execution metadata.
     fn render_composer(
         &self,
+        feedback: Option<connection_feedback::Placement>,
         t: &Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.render_composer_for(
             &self.session,
             &self.composer,
             &self.attach.pending,
-            false,
+            None,
+            feedback,
             t,
             window,
             cx,
@@ -3598,73 +4078,140 @@ impl MobileApp {
         session: &SessionState,
         composer: &Entity<TextInput>,
         pending: &[jcode_mobile_core::SessionImage],
-        preview: bool,
+        preview_tab: Option<u64>,
+        feedback: Option<connection_feedback::Placement>,
         t: &Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let local = self.session_is_local_chat(session);
-        let cloud_failover = local && self.local_chat_cloud_failover(session);
+        let preview = preview_tab.is_some();
+        let editable = (!preview && self.voice.sending()).then(|| self.unreserved_attachments());
+        let pending = editable.as_deref().unwrap_or(pending);
+        let tab = preview_tab.unwrap_or(self.active_tab);
+        let computer = self.computer_session(tab);
+        let hosted_view = self.shows_native_context(tab);
+        let local = session.computer_draft.is_some() || computer.is_some();
+        let hosted = computer.and_then(|_| self.native_status_for(session));
+        // Removing media cannot resolve an earlier tool or a pending check.
+        let text_only = hosted.is_some_and(|status| status.ready()) && !pending.is_empty();
         let moving_to_cloud = local
             && session
                 .session_id
                 .as_deref()
                 .is_some_and(|id| self.local_transfer_in_flight(id));
         let processing = session.is_processing;
-        let ready = session.session_id.is_some()
-            && ((session.phase == ConnectionPhase::Connected
-                && (!local || self.local_chat_ready(session)))
-                || (cloud_failover && !self.offline && self.local_chat_ready(session)));
+        let sleeping = !local && session.phase == ConnectionPhase::Sleeping;
+        let attaching = !preview && self.attaching_media();
+        let delivery = local.then(|| self.local_delivery_status(session)).flatten();
+        let ready = !attaching && !text_only
+            && session.session_id.is_some()
+            && if local {
+                self.local_chat_ready(session)
+                    && (!self.offline || session.phase == ConnectionPhase::Connected)
+            } else {
+                sleeping || session.phase == ConnectionPhase::Connected
+            };
+        let cloud_failover = ready && local && self.local_chat_cloud_failover(session);
         let has_text = !composer.read(cx).text().trim().is_empty() || !pending.is_empty();
         let focused = !preview && composer.read(cx).is_focused(window);
+        let send_enabled = !self.phone_offline() && ready && (has_text || sleeping);
+        // GPUI can synthesize both mouse events on lift. If verification
+        // lands while a finger is on disabled Send, it isn't a new tap.
+        // This timestamp lives only for consecutive enabled editor frames.
+        let first_prompt = !preview && session.selected_repo.is_some() && session.transcript.is_empty();
+        let enabled_at = (first_prompt && send_enabled).then(|| {
+            *window.use_keyed_state(("repo-send", tab), cx, |_, _| std::time::Instant::now()).read(cx)
+        });
         // A six-line draft must not grow through the software keyboard on
         // compact phones. Keep the draft intact and let TextInput scroll its
         // caret within a viewport-sized number of visible lines instead.
-        let height = self
-            .device
-            .map_or(f32::from(window.viewport_size().height), |(_, h)| h);
-        let (top, base) = if self.device.is_some() {
-            (self.safe.top, self.safe.bottom)
-        } else {
-            let safe = window.window_insets().safe_area;
-            (f32::from(safe.top), f32::from(safe.bottom))
-        };
-        let available = (height - top - base - self.kb_lift - 48.).max(0.);
+        let available = self.chat_height(window);
         let compact = self.keyboard_up && available < 240.;
         let line_height = f32::from(crate::system::fs(20.));
         // Reserve composer chrome and metadata before budgeting visible rows.
-        let tray = if pending.is_empty() { 0. } else { 64. };
-        let menu = if !preview && self.attach.menu {
-            52.
+        // The phone can play the original movie, but direct Cloud has no
+        // submitting computer for video reads. Disclose what leaves the phone
+        // before Send, including on a sleeping tab or a parked preview.
+        let video_frames = (cfg!(any(target_os = "ios", target_os = "android")) || (cfg!(any(target_os = "linux", test)) && self.offline))
+            && !local && session.cloud_workspace() == Workspace::Execution
+            && pending.iter().any(|item| item.is_video());
+        let tray = if pending.is_empty() { 0. } else { 64. }
+            + if video_frames { line_height } else { 0. };
+        let choosing = !preview && self.attach.menu;
+        // The attachment icons share the repository row. Only reserve the
+        // extra height for their touch targets, not a separate toolbar.
+        let menu = if choosing { (44. - git_info::summary_height()).max(0.) } else { 0. };
+        // The repository and metadata rows include their touch padding.
+        // Adding Git beside the folder never takes a line from the editor.
+        let gap = if compact { 1. } else { 2. };
+        // Activity and usage share the single metadata line. A report arriving
+        // or expiring must not move the editor or change the draft's line limit.
+        let context_height = git_info::summary_height() + composer_context::line_height() + 4. * gap;
+        // Reserve both the full button targets and the bare input’s 10pt
+        // insets on the first frame after a Dynamic Type change.
+        let editor_height = (line_height + 20.).max(COMPOSER_BUTTON_SIZE);
+        let gutter = 12.;
+        let input_gap = 4.;
+        let row_width = self.content_width() - 2. * gutter;
+        // Reserve one full touch target above the editor for the compact
+        // warning and retry. Don't repeat the connecting note underneath it.
+        let (problem, panel) = match feedback {
+            Some(connection_feedback::Placement::Docked(issue)) => (Some(issue), false),
+            Some(connection_feedback::Placement::Panel(_) | connection_feedback::Placement::Opening) => (None, true),
+            None => (None, false),
+        };
+        // Use one fixed-height slot from submission through acknowledgment.
+        // Only a different action (such as a transfer) needs a separate note.
+        let awaiting_receipt = local && self.awaiting_message_receipt(tab);
+        let separate_delivery = local && !compact && !awaiting_receipt && self.pending_computer_delivery(tab);
+        let show_note = hosted.is_some() || delivery.is_some()
+            || !ready && (attaching || (!panel && (problem.is_none() || separate_delivery)));
+        let reserve = editor_height + context_height + if panel && self.keyboard_up { 44. } else { 0. }
+            + if show_note { line_height + gap } else { 0. } + tray + menu;
+        // In a very short landscape keyboard viewport, keep the editable
+        // line, send button and routing warning ahead of the repository.
+        let show_repository = choosing || !compact || available >= reserve;
+        let plan_space = if self.keyboard_up && session.todo_state.as_ref().is_some_and(|s| !s.todos.is_empty()) {
+            48.
+        } else { 0. };
+        let spare = available - reserve - plan_space;
+        let camera_height = if choosing {
+            self.attach.viewfinder_height(row_width, available, spare)
         } else {
             0.
         };
-        let reserve = if local { 84. + line_height * 2. } else { 84. } + tray + menu;
-        let max_lines = ((available - reserve) / line_height).floor().clamp(1., 6.) as usize;
-        if composer.read(cx).visible_lines != Some(max_lines) {
+        let spare = spare - camera_height;
+        let max_lines = (spare / line_height).floor().clamp(1., 6.) as usize;
+        let voice_hint = (!preview && self.show_voice_hint()).then(|| {
+            crate::voice_visual::PullHint::fit(row_width - 2. * (COMPOSER_BUTTON_SIZE + input_gap))
+        });
+        let input = composer.read(cx);
+        if input.visible_lines != Some(max_lines) || input.voice_hint != voice_hint {
             composer.update(cx, |input, cx| {
                 input.visible_lines = Some(max_lines);
+                input.voice_hint = voice_hint;
                 cx.notify();
             });
         }
-        let model_raw = session.model_name.clone();
-        let model = crate::labels::pretty_model(model_raw.as_deref());
-        let effort = session
-            .reasoning_effort
-            .clone()
-            .filter(|e| !e.trim().is_empty() && model_raw.is_some());
-        let account = crate::labels::routed_account_label(session.account_masked_email.as_deref());
-        let open_picker = cx.listener(|this, _, window, cx| {
-            window.blur(cx);
-            if !this.model_picker {
-                haptics::play(Haptic::Light);
-            }
-            this.model_picker = true;
-            cx.notify();
-        });
+        let badge = problem.filter(|_| self.keyboard_up || (show_repository && !choosing));
+        let (repository, metadata) = self.render_composer_context(
+            session, computer, preview_tab, cloud_failover, hosted_view, badge, show_repository, t, window, cx,
+        );
+        let repository = if choosing {
+            div().flex_none().w_full().flex().items_center().gap(px(attachments::ACTION_GAP))
+                .child(div().flex_1().min_w_0().child(repository))
+                .child(self.attachment_actions(t, cx))
+        } else {
+            repository
+        };
         div()
             .id("chat-composer")
             .children(self.render_attachment_tray(pending, preview, t, cx))
+            .when(video_frames, |d| d.child(
+                label("Cloud gets video frames only, no audio", t.text_secondary, 11.)
+                    .debug_selector(|| "video-frames-disclosure".into())
+                    .px(px(4.)).min_w_0().flex_none()
+            ))
             .debug_selector(move || {
                 if preview {
                     "preview-chat-composer"
@@ -3677,11 +4224,11 @@ impl MobileApp {
             .flex_col()
             .flex_none()
             .min_w_0()
-            .gap(px(4.))
-            .px(px(12.))
-            .pt(px(if compact { 2. } else { 6. }))
-            .pb(px(if compact { 2. } else { 8. }))
-            .bg(t.background)
+            .gap(px(gap))
+            .px(px(gutter))
+            .py(px(gap))
+            .relative()
+            .bg(glass::editor(t.background))
             .when_some(
                 if preview
                     || self.voice.auto_send
@@ -3700,48 +4247,95 @@ impl MobileApp {
                     )
                 },
             )
-            .when(!ready, |d| {
+            .when(!preview && local, |d| d.children(self.local_review_control(t, cx)))
+            .when(!preview && session.has_recalled_prompt(), |d| d.child(self.recalled_control(t, cx)))
+            .when(show_note, |d| {
+                // Allow for the frame, status insets and 0.6em mono advance.
+                let cells = ((self.content_width() - 40.) / (0.6 * f32::from(crate::system::fs(10.5)))) as usize;
                 d.child(
                     label(
-                        if moving_to_cloud {
+                        if attaching && self.attach.holding_video() {
+                            "Release to attach video"
+                        } else if attaching {
+                            "Preparing attachment…"
+                        } else if hosted.is_some() && moving_to_cloud {
+                            "Creating separate Cloud copy…"
+                        } else if text_only {
+                            const REMOVE: &str = "Serverless accepts text only. Remove attachments.";
+                            if cells < REMOVE.len() { "Remove attachments" } else { REMOVE }
+                        } else if moving_to_cloud {
                             "Moving session to cloud…"
-                        } else if local && compact {
-                            "Waiting for your computer"
+                        } else if let Some(status) = delivery.as_deref() {
+                            status
+                        } else if let Some(status) = hosted {
+                            status.composer_label(cells)
+                        } else if self.phone_offline() {
+                            "Phone offline. Draft kept."
+                        } else if awaiting_receipt {
+                            "Delivery pending"
+                        } else if session.computer_draft.is_some() && matches!(session.phase, ConnectionPhase::Provisioning { .. }) {
+                            "Starting session… You can keep typing."
+                        } else if session.computer_draft.is_some() && session.selected_repo.is_some() {
+                            "Not connected. Draft kept."
+                        } else if local && session.phase == ConnectionPhase::Connected {
+                            "Waiting to send. Your draft stays here."
+                        } else if local && matches!(session.phase, ConnectionPhase::Provisioning { .. }) {
+                            "Checking session…"
                         } else if local {
-                            "Waiting for your computer or message delivery. Your draft stays here."
+                            "Computer sync unavailable. Your draft stays here."
                         } else if matches!(
                             session.phase,
-                            ConnectionPhase::Failed { .. } | ConnectionPhase::Disconnected
+                            ConnectionPhase::Failed { .. } | ConnectionPhase::Disconnected | ConnectionPhase::Reconnecting { .. }
                         ) {
-                            "Not connected. Your draft stays here."
+                            "Cloud not ready. Draft kept."
                         } else {
-                            "Connecting… You can keep typing."
-                        },
-                        t.text_muted,
+                            "Connecting… Keep typing."
+                        }.to_owned(),
+                        if hosted.is_some() { t.text_secondary } else { t.text_muted },
                         10.5,
                     )
-                    .debug_selector(|| "composer-connection-status".into())
+                    .when(problem.is_none(), |d| d.debug_selector(|| "composer-connection-status".into()))
+                    .truncate()
                     .px(px(8.)),
                 )
             })
+            .when(
+                !preview && local && self.local_delivery_uncertain(session),
+                |d| {
+                    d.child(
+                        outline_button(
+                            "local-delivery-checked",
+                            "I checked the computer. Allow another message",
+                            true,
+                            t,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.acknowledge_local_delivery(cx)),
+                        ),
+                    )
+                },
+            )
+            .children(self.tray_viewfinder(camera_height, t, cx))
+            .children(problem.filter(|_| badge.is_none()).map(|p| p.render_pill(self, self.content_width() - 24., preview, t, cx).1))
+            .when(show_repository, |d| d.child(repository))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .px(px(4.))
-                    .min_h(px(52.))
+                    .gap(px(input_gap))
+                    .min_h(px(editor_height))
                     .relative()
-                    .rounded(px(26.))
-                    .child(self.composer_recorder())
+                    .rounded(px(editor_height / 2.))
+                    .bg(with_alpha(t.background, 0.28))
+                    .when(!preview, |d| d.child(self.composer_recorder()))
                     .child(crate::ink_border::ink_frame(
-                        26.,
+                        editor_height / 2.,
                         if focused { t.text } else { t.text_muted },
                     ))
                     .child(
-                        round_button("attach-photo", "+", t.text_secondary, !preview, t)
-                            .a11y_button("Attach photo or video")
-                            .when(!preview, |d| {
+                        round_button("attach-photo", if choosing { "×" } else { "+" }, t.text_secondary, !preview && (choosing || !hosted_view), t)
+                            .a11y_button(if choosing { "Close attachments" } else { "Add attachment" })
+                            .when(!preview && (choosing || !hosted_view), |d| {
                                 d.on_click(
                                     cx.listener(|this, _, _, cx| this.toggle_attach_menu(cx)),
                                 )
@@ -3807,13 +4401,25 @@ impl MobileApp {
                         } else {
                             round_button(
                                 "send",
-                                if ready { "↑" } else { "…" },
+                                if sleeping && !has_text { "↻" } else { "↑" },
                                 t.text_strong,
-                                ready && has_text,
+                                send_enabled,
                                 t,
                             )
-                            .a11y_button(if !ready {
+                            .a11y_button(if attaching {
+                                "Preparing attachment"
+                            } else if self.phone_offline() {
+                                "Phone offline. Your draft stays here."
+                            } else if text_only {
+                                "Remove attachments to send on serverless"
+                            } else if let Some(status) = hosted {
+                                if status.ready() { "Send in this serverless chat" } else { status.label() }
+                            } else if awaiting_receipt && !ready {
+                                "Waiting for delivery confirmation"
+                            } else if !ready {
                                 "Waiting for connection"
+                            } else if sleeping && !has_text {
+                                "Resume workspace"
                             } else if cloud_failover {
                                 "Continue in cloud"
                             } else if local {
@@ -3823,171 +4429,36 @@ impl MobileApp {
                             } else {
                                 "Send message"
                             })
-                            .when(ready && has_text, |d| {
-                                d.on_click(cx.listener(|this, _, _, cx| this.send_draft(cx)))
+                            .when(focused && first_prompt, |d| {
+                                d.on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                                    let pressed = cx.try_global::<crate::platform::PanInput>()
+                                        .and_then(crate::platform::PanInput::tap_started);
+                                    if !send_enabled || pressed.zip(enabled_at).is_some_and(|(down, at)| down < at) {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    }
+                                })
+                            })
+                            .when(send_enabled, |d| {
+                                d.on_click(cx.listener(move |this, _, _, cx| {
+                                    let pressed = cx.try_global::<crate::platform::PanInput>()
+                                        .and_then(crate::platform::PanInput::tap_started);
+                                    let since = this.feel.recalled_at.max(enabled_at);
+                                    if pressed.zip(since).is_none_or(|(down, at)| down >= at) {
+                                        this.send_draft(cx);
+                                    }
+                                }))
                             })
                             .into_any_element()
                         },
                     ),
             )
-            // With the keyboard up, nothing sits under the input line: the
-            // model, effort, provider and directory return when it closes.
-            .when(local && !self.keyboard_up, |d| {
-                d.child(
-                    label(
-                        if moving_to_cloud {
-                            "Moving session to cloud…"
-                        } else if cloud_failover {
-                            if compact {
-                                "Offline · Sends in cloud"
-                            } else {
-                                "Computer is offline · Sending continues in cloud"
-                            }
-                        } else if compact {
-                            "On your computer"
-                        } else {
-                            "On your computer · Messages run there, not in cloud"
-                        },
-                        t.text_muted,
-                        10.5,
-                    )
-                    .debug_selector(|| "local-chat-location".into())
-                    .px(px(8.)),
-                )
-            })
-            .when(
-                !preview && local && self.local_delivery_uncertain(session),
-                |d| {
-                    d.child(
-                        outline_button(
-                            "local-delivery-checked",
-                            "I checked the computer. Allow another message",
-                            true,
-                            t,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.acknowledge_local_delivery(cx)),
-                        ),
-                    )
-                },
-            )
-            .when(!local && !self.keyboard_up, |d| {
-                d.child(
-                    div()
-                        .id("chat-metadata")
-                        .debug_selector(move || {
-                            if preview {
-                                "preview-chat-metadata"
-                            } else {
-                                "chat-metadata"
-                            }
-                            .into()
-                        })
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(4.))
-                        .px(px(4.))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_auto()
-                                .items_center()
-                                .gap(px(4.))
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(
-                                    pill("pill-model", model, t)
-                                        .flex_shrink_1()
-                                        .min_w(px(48.))
-                                        .on_click(open_picker),
-                                )
-                                .when_some(effort, |d, e| {
-                                    d.child(
-                                        pill("pill-effort", e, t).flex_shrink_1().min_w(px(24.)),
-                                    )
-                                })
-                                .child(
-                                    pill("pill-account", account, t)
-                                        .flex_shrink_1()
-                                        .min_w(px(40.))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            window.blur(cx);
-                                            if !this.model_picker {
-                                                haptics::play(Haptic::Light);
-                                            }
-                                            this.model_picker = true;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child({
-                            // Desktop's location label: cloud icon, repo name,
-                            // then its dim parent path on the cloud VM.
-                            let (name, parent) =
-                                crate::labels::cloud_location(session.working_dir.as_deref());
-                            div()
-                                .id("location")
-                                .debug_selector(move || {
-                                    if preview {
-                                        "preview-location"
-                                    } else {
-                                        "location"
-                                    }
-                                    .into()
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_dir_picker(window, cx)
-                                }))
-                                .flex_shrink(8.)
-                                .min_w_0()
-                                .px(px(4.))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(crate::ink_border::ink_icon(
-                                    "icons/cloud.svg",
-                                    14.,
-                                    9.,
-                                    t.text_secondary,
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(crate::system::fs(11.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(t.text_secondary)
-                                        .child(crate::labels::clip(&name, 22)),
-                                )
-                                .children(if preview {
-                                    None
-                                } else {
-                                    self.render_git_summary(t, cx)
-                                })
-                                .when_some(parent, |d, p| {
-                                    d.child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(crate::system::fs(10.5))
-                                            .text_color(t.text_muted)
-                                            .child(p),
-                                    )
-                                })
-                        }),
-                )
-            })
+            .child(metadata)
     }
 
     /// Bottom sheet listing every model route, grouped by model. Tapping one
     /// switches the session to that model on that provider.
-    fn render_model_picker(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_model_picker(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use jcode_mobile_core::routes::{method_label, route_spec};
         let current_model = self.session.model_name.clone().unwrap_or_default();
         let current_provider = self.session.provider_name.clone().unwrap_or_default();
@@ -4093,8 +4564,19 @@ impl MobileApp {
                             .px(px(12.))
                             .pb(px(8.))
                             .child(if empty {
-                                label("Loading models…", t.text_muted, 13.)
-                                    .p(px(8.))
+                                let message = if let Some(issue) = self.link_notice(self.active_tab, &self.session)
+                                    && issue.kind != connection_feedback::Kind::Connecting
+                                {
+                                    issue.spoken()
+                                } else if matches!(self.session.phase, ConnectionPhase::Failed { .. }) {
+                                    "Cloud connection failed. Reconnect to load models.".to_owned()
+                                } else if connection_feedback::slow_wait(("models-wait", self.session.connection_epoch), window, cx) {
+                                    "Models are slow to load. Check your connection.".to_owned()
+                                } else {
+                                    "Loading models…".to_owned()
+                                };
+                                label(message, t.text_secondary, 13.)
+                                    .whitespace_normal().p(px(8.))
                                     .into_any_element()
                             } else {
                                 rows.into_any_element()
@@ -4127,151 +4609,6 @@ impl MobileApp {
         cx.notify();
     }
 
-    fn settings_machine_label(&self) -> String {
-        if self.is_local_chat() {
-            self.local_chat_host()
-                .filter(|host| !host.trim().is_empty())
-                .unwrap_or("Your computer")
-                .to_owned()
-        } else {
-            "jcode-cloud".to_owned()
-        }
-    }
-
-    fn render_settings(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let s = &self.session;
-        let paired = self.account.as_ref().is_some_and(direct::is_direct);
-        let info = [
-            (
-                if paired { "Computer" } else { "Account" },
-                self.account.as_ref().and_then(|a| a.email.clone()),
-            ),
-            ("Machine", Some(self.settings_machine_label()).filter(|_| !paired)),
-            ("Version", s.server_version.clone()),
-            ("Model", s.model_name.clone()),
-            ("Provider", s.provider_name.clone()),
-            ("Session", s.session_id.clone()),
-            (
-                "Tokens",
-                Some(format!("↑{} ↓{}", s.token_input, s.token_output)),
-            ),
-        ];
-        let apple_link = self.render_apple_link(cx);
-        let machine = self.render_cloud_machine(t, cx);
-        let default_dir = self.render_default_dir(t, cx);
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(48.))
-                    .px(px(14.))
-                    .bg(t.background)
-                    .child(
-                        div()
-                            .id("back").debug_selector(|| "back".into()).a11y_button("Back")
-                            .cursor_pointer()
-                            .text_color(t.text_strong)
-                            .text_size(crate::system::fs(13.))
-                            .child(div().flex().items_center().gap(px(2.)).child(crate::icons::icon(crate::icons::Icon::ChevronLeft, px(16.), t.text_strong)).child("back"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.feel_back();
-                                cx.notify()
-                            })),
-                    )
-                    .child(div().flex_1().flex().justify_center().child(label("settings", t.text_strong, 13.)))
-                    .child(div().w(px(48.))),
-            )
-            .child(
-                div().id("settings").flex_1().overflow_y_scroll().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .p(px(16.))
-                        .child(outline_button("gesture-guide", if self.gesture_guide_open { "Hide gesture guide" } else { "Show gesture guide" }, true, t)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.gesture_guide_open = !this.gesture_guide_open;
-                                cx.notify();
-                            })))
-                        .when(self.gesture_guide_open, |d| d.child(
-                            gesture_map(t)
-                        ))
-                        .child(div().flex().flex_col().gap(px(8.)).children(info.into_iter().filter(|(k, v)| *k != "Machine" || v.is_some()).map(|(k, v)| {
-                            div()
-                                .flex()
-                                .justify_between()
-                                .gap(px(12.))
-                                .text_size(crate::system::fs(12.))
-                                .child(div().flex_none().text_color(t.text_muted).child(k))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(t.text)
-                                        .child(v.unwrap_or_else(|| "—".into())),
-                                )
-                        })))
-                        .child(div().h(px(1.)).bg(t.border))
-                        .child(default_dir)
-                        .child(div().h(px(1.)).bg(t.border))
-                        .child(outline_button("new", "New session", true, t).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.new_tab(cx);
-                                this.screen = Screen::Chat;
-                            },
-                        )))
-                        .child(outline_button("clear", "Clear conversation", !self.is_local_chat(), t).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if this.is_local_chat() { return; }
-                                haptics::play(Haptic::Rigid);
-                                this.session.apply_intent(LocalIntent::ClearedConversation);
-                                this.sync_turn_keepalive();
-                                this.send(|id| Request::Clear { id });
-                                this.screen = Screen::Chat;
-                                cx.notify()
-                            },
-                        )))
-                        .when(self.is_local_chat(), |d| d.child(label(
-                            "To clear this conversation, use Jcode on your computer.", t.text_muted, 11.,
-                        )))
-                        .when(self.cloud_account().is_some(), |d| d.child(machine))
-                        .children(apple_link)
-                        .child(
-                            outline_button("sign-out", "Sign out", true, t)
-                                .text_color(t.error)
-                                .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
-                        )
-                        .when(self.cloud_account().is_some(), |d| d.child(
-                            outline_button(
-                                "delete-account",
-                                match self.delete_step {
-                                    0 => "Delete account",
-                                    1 => "Tap again to permanently delete",
-                                    _ => "Deleting account…",
-                                },
-                                self.account.is_some() && self.delete_step < 2,
-                                t,
-                            )
-                            .text_color(t.error)
-                            .on_click(cx.listener(|this, _, _, cx| this.delete_account_tap(cx))),
-                        ))
-                        .when(self.delete_step == 1, |d| {
-                            d.child(label(
-                                "Cancels your subscription and erases your jcode.sh account. This cannot be undone.",
-                                t.text_muted,
-                                11.,
-                            ))
-                        })
-                        .when_some(self.delete_error.clone(), |d, e| d.child(label(e, t.error, 11.))),
-                ),
-            )
-            .into_any_element()
-    }
 }
 
 fn picker_row(
@@ -4311,6 +4648,8 @@ fn picker_row(
         .when(selected, |d| d.child(crate::icons::glyph("✓", t.text_strong, 14.)))
 }
 
+const COMPOSER_BUTTON_SIZE: f32 = 44.;
+
 fn round_button(
     id: &'static str,
     glyph: &'static str,
@@ -4321,7 +4660,7 @@ fn round_button(
     div()
         .id(id)
         .debug_selector(move || id.into())
-        .size(px(44.))
+        .size(px(COMPOSER_BUTTON_SIZE))
         .flex_none()
         .flex()
         .items_center()
@@ -4391,20 +4730,7 @@ fn transcript_scrollbar(
 /// The TUI's account router block: every routed account with what is left,
 /// so a rate limit shows at a glance whether another account can carry on.
 fn account_router_card(session: &SessionState, t: &Theme) -> gpui::Div {
-    use jcode_mobile_core::account_usage::AccountStatus;
-    let pct_color = |left: u8| match left {
-        0 => t.error,
-        1..=20 => t.warning,
-        _ => t.ok,
-    };
-    let bar = |left: u8| {
-        div()
-            .w(px(36.))
-            .h(px(3.))
-            .rounded(px(2.))
-            .bg(with_alpha(t.text_muted, 0.25))
-            .child(div().h_full().rounded(px(2.)).w(px(36. * (100 - left) as f32 / 100.)).bg(pct_color(left)))
-    };
+    let now = sidebar::now_ms();
     let mut card = div()
         .w_full()
         .flex()
@@ -4419,56 +4745,25 @@ fn account_router_card(session: &SessionState, t: &Theme) -> gpui::Div {
     if session.account_usage.is_empty() {
         card = card.child(label("No account usage reported yet", t.text_muted, 11.));
     }
-    for row in &session.account_usage {
-        let dot = match row.status() {
-            AccountStatus::Available => t.ok,
-            AccountStatus::Unknown => t.warning,
-            AccountStatus::Exhausted => t.error,
-        };
-        let active = session.is_active_account(row);
-        let mut windows = div().flex().flex_wrap().items_center().gap_x(px(8.)).gap_y(px(2.)).pl(px(14.));
-        for w in &row.windows {
-            windows = windows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(label(w.label.clone(), t.text_muted, 11.))
-                    .child(bar(w.left_pct))
-                    .child(label(format!("{}% left", w.left_pct), pct_color(w.left_pct), 11.)),
-            );
-        }
-        if let Some(n) = row.banked_resets {
-            windows = windows.child(label(format!("↻ {n} reset{}", if n == 1 { "" } else { "s" }), t.ok, 11.));
-        }
-        if row.error.is_some() || row.windows.is_empty() {
-            let note = row.error.clone().unwrap_or_else(|| "usage unknown".into());
-            windows = windows.child(label(note, t.text_muted, 11.).whitespace_normal());
-        }
-        card = card.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(div().size(px(7.)).rounded_full().bg(dot))
-                        .child(label(row.provider, if active { t.text_strong } else { t.text_muted }, 12.))
-                        .child(label(row.name.clone(), if active { t.text_strong } else { t.text }, 12.))
-                        .when(active, |d| d.child(label("· this session", t.accent, 11.))),
-                )
-                .child(windows),
-        );
+    for mut row in session.account_usage.iter().cloned() {
+        row.discard_expired(now);
+        card = card.child(provider_accounts::account_row(&row, session.is_active_account(&row), now, t));
     }
     card
 }
 
 fn banner(msg: &str, tint: Hsla, t: &Theme) -> gpui::Div {
+    // The reducer already replaced the wire message with an exact, safe detail.
+    // Never re-parse arbitrary provider errors on the render path.
+    let block = ProviderBlock::from_detail(msg);
+    let (icon, tint) = if block.is_some() {
+        (crate::icons::Icon::Warning, t.metric_colors().1)
+    } else {
+        (crate::icons::Icon::Close, tint)
+    };
     div()
         .w_full()
+        .when(block.is_some(), |d| d.flex_none().min_h(px(44.)))
         .relative()
         .px(px(10.))
         .py(px(8.))
@@ -4476,16 +4771,21 @@ fn banner(msg: &str, tint: Hsla, t: &Theme) -> gpui::Div {
         .bg(with_alpha(tint, 0.06))
         .ink_border(6., with_alpha(tint, 0.3))
         .overflow_hidden()
-        .child(crate::icons::icon(crate::icons::Icon::Close, px(14.), tint).absolute().left(px(10.)).top(px(9.)))
+        .child(crate::icons::icon(icon, px(14.), tint).absolute().left(px(10.)).top(px(9.)))
         // Use block layout, not a flex text item: native GPUI can otherwise
         // reserve wrapped height while painting an intrinsic-width single line.
         .child(
-            div().pl(px(20.)).child(
-                label(msg.to_string(), t.text, 12.)
+            div().pl(px(20.))
+                .when(block.is_some(), |d| d.child(
+                    label(ProviderBlock::TITLE, tint, 13.)
+                        .debug_selector(|| "provider-block-title".into())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .w_full().whitespace_normal().mb(px(3.)),
+                ))
+                .child(label(msg.to_string(), t.text, 12.)
                     .debug_selector(|| "banner-text".into())
                     .w_full()
-                    .whitespace_normal(),
-            ),
+                    .whitespace_normal()),
         )
 }
 
@@ -4520,8 +4820,12 @@ impl Render for MobileApp {
                 &format!("entries={}", self.session.transcript.len()),
             );
         }
+        if self.screen == Screen::Chat {
+            self.sync_review_stack(cx);
+        }
         if !self.offline {
-            crate::notify::set_visible_session(self.session.session_id.clone());
+            let visible = self.session.session_id.clone().filter(|_| !self.review_is_empty());
+            crate::notify::set_visible_session(visible);
         }
         self.system_tick(window, cx);
         self.sync_spinner_tick(cx);
@@ -4587,8 +4891,12 @@ impl Render for MobileApp {
         // The simulated keyboard stays on screen while it slides away.
         let kb_visible = self.device.is_some() && bottom > self.safe.bottom + 0.5;
         let t = Theme::get(cx);
+        if self.screen != Screen::Settings && self.settings_section.is_some() {
+            // Includes edge-swipe Back and leaving Settings through a cloud action.
+            self.set_settings_section(None);
+        }
         let body = match self.screen {
-            Screen::SignIn => self.render_sign_in(&t, cx),
+            Screen::SignIn => self.render_sign_in(&t, window, cx),
             Screen::Chat => self.render_chat(&t, window, cx),
             Screen::Settings => self.render_settings(&t, cx),
         };
@@ -4599,7 +4907,7 @@ impl Render for MobileApp {
                 .flex()
                 .flex_col()
                 .child(body)
-                .child(self.render_tab_menu(id, &t, cx))
+                .child(self.render_tab_menu(id, &t, window, cx))
                 .into_any_element()
         } else {
             body
@@ -4611,7 +4919,7 @@ impl Render for MobileApp {
                 .flex()
                 .flex_col()
                 .child(body)
-                .child(self.render_model_picker(&t, cx))
+                .child(self.render_model_picker(&t, window, cx))
                 .into_any_element()
         } else {
             body
@@ -4629,39 +4937,34 @@ impl Render for MobileApp {
             body
         };
         let body = self.feel_wrap(body, &t, window, cx);
-        let body = match self.render_session_map(&t, window, cx) {
-            Some(map) => div()
-                .relative()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(body)
-                .child(map)
-                .into_any_element(),
-            None => body,
-        };
+        let body = self.render_session_map(body, &t, window, cx);
         let body = self.wrap_wide(body, &t, window, cx);
         self.drawer_insets = (top, base);
         let drawer = self.render_drawer(&t, window, cx);
-        let viewer = self.image_viewer(&t, cx);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let body = match &self.notification_demo {
+            Some(demo) => {
+                let short = self.device.is_some_and(|(_, h)| h - top - bottom < 210.);
+                demo.render(body, self.safe, short, &t, cx)
+            }
+            None => body,
+        };
+        let viewer = self.render_draft_viewer(window, &t, cx);
         let viewing = viewer.is_some();
-        let body = viewer.unwrap_or(body);
         let screen = div()
             .relative()
             .flex()
             .flex_col()
-            .bg(t.background)
+            .bg(if viewing { gpui::black() } else { t.background })
             .text_color(t.text)
             .font_family(FONT)
             .pt(px(top))
             .pb(px(bottom))
             .overflow_hidden()
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.keep_current_tab()))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.close_image(cx) {
-                    cx.stop_propagation();
-                    return;
-                }
-                if cfg!(target_os = "android")
+                this.keep_current_tab();
+                if (cfg!(target_os = "android") || this.attach.viewer.is_some())
                     && event.keystroke.key == "escape"
                     && this.system_back(window, cx)
                 {
@@ -4673,16 +4976,20 @@ impl Render for MobileApp {
                 window.blur(cx);
                 window.dismiss_virtual_keyboard();
             })
-            // Two-finger pinch out: zoom to the map of live sessions.
+            // Pinch to a chosen overview scale. Inline photos own their own pinches.
             .on_pinch(
                 cx.listener(move |this, ev: &gpui::PinchEvent, _, cx| {
-                    if !viewing { this.session_map_pinch(ev, cx) }
+                    this.keep_current_tab();
+                    if this.attach.viewer.is_none() {
+                        this.session_map_pinch(ev, cx);
+                    }
                 }),
             )
-            .child(body)
+            // Don't mount the chat's capture-phase gestures behind an open photo.
+            .when(!viewing, |d| d.child(body).children(drawer))
+            .children(viewer)
             // A software keyboard belongs above every app overlay, as UIKit
             // does. The drawer must not occlude its own search/transfer keys.
-            .when(!viewing, |d| d.children(drawer))
             .when(kb_visible, |d| {
                 let this = cx.entity().downgrade();
                 let on_key: std::rc::Rc<dyn Fn(crate::sim_keyboard::Key, &mut Window, &mut App)> =
@@ -4707,10 +5014,16 @@ impl Render for MobileApp {
                         )),
                 )
             });
+        // Flush the authoritative surface list even if this frame no longer
+        // has a chat (viewer, settings, sign-out or a covered transcript).
+        let screen = screen.children(self.html.finish(self.html_unobstructed(), cx));
         // Dev hook (JCODE_MOBILE_FRAMELESS): bare screen for App Store screenshots.
         if self.device.is_some() && std::env::var_os("JCODE_MOBILE_FRAMELESS").is_some() {
             return screen.size_full().into_any_element();
         }
+        let paint_cutout = self.safe.top >= 47.;
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let paint_cutout = paint_cutout && !self.notification_demo.as_ref().is_some_and(|demo| demo.replaces_camera());
         match self.device {
             // Preview: an exact-size device screen centred in whatever window
             // the compositor gives us (tiling WMs ignore the requested size).
@@ -4729,7 +5042,7 @@ impl Render for MobileApp {
                         .rounded(px(48.))
                         .border_1()
                         .border_color(t.input_border)
-                        .when(self.safe.top >= 47., |d| {
+                        .when(paint_cutout, |d| {
                             d.child(
                                 // Only paint hardware inside its reserved safe area.
                                 div()
@@ -4839,6 +5152,10 @@ impl MobileApp {
     /// Keep keyboard visibility, configuration, and keystroke routing on the
     /// same field inventory, including fields in transient overlays.
     fn focused_text_input(&self, window: &Window, cx: &App) -> Option<Entity<TextInput>> {
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Some(demo) = &self.notification_demo && demo.reply.read(cx).is_focused(window) {
+            return Some(demo.reply.clone());
+        }
         [
             &self.email,
             &self.code,
@@ -4846,12 +5163,12 @@ impl MobileApp {
             &self.drawer_search,
             &self.dir_input,
             &self.transfer_input,
-            &self.default_dir_input,
         ]
         .into_iter()
         .find(|input| input.read(cx).is_focused(window))
         .cloned()
         .or_else(|| self.focused_rename_input(window, cx))
+        .or_else(|| self.shortcut_input().filter(|i| i.read(cx).is_focused(window)).cloned())
         .or_else(|| {
             self.apple_link
                 .as_ref()
@@ -4972,7 +5289,7 @@ mod monkey_tests {
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
             });
-            for selector in ["menu", "new-session", "send"] {
+            for selector in ["tab-0", "new-session", "send"] {
                 let bounds = cx.debug_bounds(selector).expect("primary control rendered");
                 assert!(
                     bounds.size.width >= px(44.) && bounds.size.height >= px(44.),
@@ -4983,8 +5300,9 @@ mod monkey_tests {
                     "{selector}: {bounds:?}"
                 );
             }
-            let tab = cx.debug_bounds("tab-0").expect("tab rendered");
-            assert!(tab.size.height >= px(44.));
+            let version = cx.debug_bounds("version-label").expect("empty chat version");
+            assert!(version.left() >= px(16.) && version.right() <= px(width - 16.));
+            assert!(version.size.height <= px(22.), "version wrapped: {version:?}");
             let send = cx.debug_bounds("send").unwrap();
             cx.simulate_click(send.center(), Modifiers::default());
             view.read_with(cx, |app, cx| {
@@ -5139,17 +5457,48 @@ mod monkey_tests {
     }
 }
 
-/// "Jcode Mobile v0.1.0 · build 1793919915": the build number is the
-/// CFBundleVersion TestFlight lists, so installs are told apart on screen.
+/// Keep source timestamps and commit IDs in diagnostics. Only an installed
+/// bundle has a build number to match against TestFlight.
 pub(crate) fn version_label() -> &'static str {
     static LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     LABEL.get_or_init(|| {
-        let build = jcode_mobile_core::crash::bundle_version().unwrap_or_else(|| "dev".into());
-        format!(
-            "Jcode Mobile v{} · build {build}",
-            env!("CARGO_PKG_VERSION")
+        format_version_label(
+            env!("CARGO_PKG_VERSION"),
+            jcode_mobile_core::crash::testflight_ordinal(),
         )
     })
+}
+
+fn format_version_label(version: &str, ordinal: Option<u32>) -> String {
+    let title = format!("Jcode version ({version}), dev");
+    match ordinal {
+        Some(number) => format!("{title} (#{number})"),
+        None => title,
+    }
+}
+
+/// JetBrains Mono advances 0.6 em per ASCII glyph. Respect Dynamic Type up
+/// to the largest half-point size that fits the entire build number.
+fn version_size(text: &str, available: f32) -> gpui::Pixels {
+    let fit = (available - 2.) / (0.6 * text.len().max(1) as f32);
+    crate::system::fs(12.).min(px((2. * fit).floor() / 2.)).max(px(1.))
+}
+
+#[test]
+fn mobile_version_fits_one_line_with_the_testflight_ordinal() {
+    let installed = format_version_label("0.1.0", Some(87));
+    assert_eq!(installed, "Jcode version (0.1.0), dev (#87)");
+    assert_eq!(format_version_label("0.1.0", Some(88)), "Jcode version (0.1.0), dev (#88)");
+    assert_eq!(format_version_label("0.1.0", None), "Jcode version (0.1.0), dev");
+    assert!(!version_label().contains(['\n', '+']));
+    for scale in [1., 1.4, 2.] {
+        let _settings = crate::system::settings_fixture(scale, true, false);
+        for available in [248., 288., 358., 578.] {
+            let size = f32::from(version_size(&installed, available));
+            assert!(size >= 10. && (size * 0.6 * installed.len() as f32).ceil() <= available);
+        }
+        assert_eq!(version_size(&installed, 650.), crate::system::fs(12.));
+    }
 }
 
 /// Full-area loading state: the spinning ink donut over a quiet caption.
@@ -5157,6 +5506,7 @@ pub(crate) fn loading_screen(
     caption: &'static str,
     t: &crate::theme::Theme,
     started: std::time::Instant,
+    compact: bool,
 ) -> impl IntoElement {
     div()
         .debug_selector(|| "loading-screen".into())
@@ -5167,6 +5517,6 @@ pub(crate) fn loading_screen(
         .items_center()
         .justify_center()
         .gap(px(14.))
-        .child(crate::donut::animated_donut(120., t.text_strong, started))
+        .when(!compact, |d| d.child(crate::donut::animated_donut(120., t.text_strong, started)))
         .child(label(caption, t.text_muted, 13.))
 }

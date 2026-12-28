@@ -67,7 +67,7 @@ impl Icon {
             Icon::Spinner => "icons/spinner.svg",
             Icon::Refresh => "icons/refresh.svg",
             Icon::Branch => "icons/git-branch.svg",
-            Icon::Mic => "icons/mic.svg",
+            Icon::Mic => "icons/microphone.svg",
         }
     }
 }

@@ -1,6 +1,31 @@
 # Connection latency
 
-## Reproduce
+## New tabs, December 20, 2026
+
+Measure **first draw** separately from **ready to send**. The former uses
+the inventory already on the phone. Reproduce offline with:
+
+```sh
+justrust test --release --locked -p jcode-mobile --lib benchmark_new_session_frame -- --ignored --nocapture --test-threads=1
+```
+
+On Linux, 500 synthetic linked-computer sessions in 500 distinct folders
+took 93.38 ms from `new_tab` through a headless GPUI draw before paging and
+4.16 ms after. Median redraws (nine per case) took 7.52 and 0.58 ms. The
+first row moved from y=602.5 to y=232.5 in the same fixture. With only 12
+folders the first draw was about 4.2 ms on either version.
+
+For direct Cloud, `JCODE_STARTUP_TRACE=1` separates discovery, health, grant,
+attach and runtime validation. Time `Connection::start_with_channel` with
+no resume ID until Connected, Attached and a verified serverless RuntimeInfo,
+not until a placeholder appears or the session list arrives. A live Linux
+probe, one fresh session per case and no messages, took 1,205 ms before and
+302 ms with `Config::prepare_cloud` given 1.4 s of background lead time.
+The latter excludes that lead time. Authorization still takes work, and an
+expired or unfinished preparation takes the normal path. These are individual
+desktop measurements, not iPhone percentiles or a cold-start guarantee.
+
+## Reproduce the persistent VM probe
 
 Run `justrust run -p jcode-mobile-core --example connection_latency` with a
 saved mobile account or the CLI account configuration. This live probe creates
@@ -74,8 +99,13 @@ server-side attachment latency. No outliers are removed from the summaries.
 - After a successful open, one independent, unattached API client is prepared
   in the background. The next caller takes exclusive ownership of it, avoiding
   SSH channel startup, bridge startup and API hello on the foreground path.
-  A miss opens normally without waiting for the refill. Only one refill can
-  run per cache entry, and no user session or message is created speculatively.
+  A miss with no worker opens normally. If a refill is already in flight, one
+  foreground caller can wait up to 250 ms for that hello. A stuck refill used
+  to cost the tab its entire two-second timeout. Now the caller can start its
+  own channel on the same master using only the remaining startup budget.
+  A slow but successful refill can still become the next spare. This trades
+  a possible overlapping API process for a bounded wait, not another login,
+  session creation or message. Ready spares still transfer immediately.
 - Prepared clients older than 30 seconds or already known to be closed are
   discarded. Eviction/sign-out drops the spare, while a weak owner prevents
   a late background refill from resurrecting an evicted cache. A refill still

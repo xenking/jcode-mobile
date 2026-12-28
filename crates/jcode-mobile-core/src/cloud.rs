@@ -174,6 +174,7 @@ pub use jcode_sdk::cloud::{Account, CloudClient, DeviceLogin, PushDevice, PushEn
 /// The fork has no hosted account service: an account base comes only from the account itself
 /// or `JCODE_API_BASE`, and empty means "not configured" (cloud calls fail without a request).
 pub const DEFAULT_API_BASE: &str = "";
+pub use crate::execution::is_execution_session;
 
 /// Kept for API stability: the browser sign-in handle.
 pub type DeviceStart = DeviceLogin;
@@ -183,6 +184,12 @@ pub type DeviceStart = DeviceLogin;
 pub const CLIENT_NAME: &str = "jcode-android";
 #[cfg(not(target_os = "android"))]
 pub const CLIENT_NAME: &str = "jcode-ios";
+
+/// Only SDK Hello advertises the attachment capability. The SDK can append
+/// its inline HTML token after ours. Older daemons see the usual mobile prefix.
+pub(crate) fn sdk_client_name() -> String {
+    format!("{CLIENT_NAME}/{}/video_attachments_v1", env!("CARGO_PKG_VERSION"))
+}
 
 /// The cloud email and device auth endpoints require this exact protocol
 /// identifier, even for mobile clients. It is not the app's display identity.
@@ -212,29 +219,8 @@ const INSPECTION_CONNECT: Duration = Duration::from_secs(10);
 /// master (no network round trip), then this device's direct key, and only
 /// then the control plane, with a short deadline instead of provisioning's.
 pub(crate) fn inspection_ssh(account: &Account) -> Result<crate::cloud_ssh::CloudSsh, String> {
-    let cached = {
-        let mut cache = warm_target().lock().unwrap();
-        cache
-            .as_mut()
-            .and_then(|entry| entry.for_account(account, Instant::now()))
-    };
-    if let Some(ssh) = cached.filter(|ssh| !ssh.is_closed()) {
-        return Ok(ssh.master().clone());
-    }
-    if let Some(state) = crate::cloud_direct::load_or_create(account)
-        && let (Some(target), Some(key)) = (state.target(), state.key())
-    {
-        match crate::cloud_ssh::CloudSsh::connect_timeout(
-            target,
-            key,
-            crate::cloud_direct::DIRECT_AUTH_TIMEOUT,
-        ) {
-            Ok(ssh) => return Ok(cache_master(account, ssh).master().clone()),
-            Err(error) if error.kind == jcode_sdk::ErrorKind::HostKeyMismatch => {
-                crate::cloud_direct::forget_target(account);
-            }
-            Err(_) => {}
-        }
+    if let Some(ssh) = known_ssh(account) {
+        return Ok(ssh);
     }
     let unreachable = || "Could not reach your cloud machine for inspection".to_string();
     let key = crate::cloud_ssh::CloudSshKey::generate(CLIENT_NAME)
@@ -254,6 +240,36 @@ pub(crate) fn inspection_ssh(account: &Account) -> Result<crate::cloud_ssh::Clou
         }
     };
     Ok(cache_master(account, ssh).master().clone())
+}
+
+/// The already authenticated master, or this device's saved direct route.
+/// Never contacts the control plane and never wakes a sleeping machine.
+pub(crate) fn known_ssh(account: &Account) -> Option<crate::cloud_ssh::CloudSsh> {
+    let cached = {
+        let mut cache = warm_target().lock().unwrap();
+        cache
+            .as_mut()
+            .and_then(|entry| entry.for_account(account, Instant::now()))
+    };
+    if let Some(ssh) = cached.filter(|ssh| !ssh.is_closed()) {
+        return Some(ssh.master().clone());
+    }
+    if let Some(state) = crate::cloud_direct::load_or_create(account)
+        && let (Some(target), Some(key)) = (state.target(), state.key())
+    {
+        match crate::cloud_ssh::CloudSsh::connect_timeout(
+            target,
+            key,
+            crate::cloud_direct::DIRECT_AUTH_TIMEOUT,
+        ) {
+            Ok(ssh) => return Some(cache_master(account, ssh).master().clone()),
+            Err(error) if error.kind == jcode_sdk::ErrorKind::HostKeyMismatch => {
+                crate::cloud_direct::forget_target(account);
+            }
+            Err(_) => {}
+        }
+    }
+    None
 }
 
 /// Drop a cached master that an inspection found dead, so a retry reconnects.
@@ -328,9 +344,19 @@ impl AccountStore {
         }
     }
     pub fn load(&self) -> Option<Account> {
+        let mut session = crate::github::session();
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if !session.begin_restore() {
+            return None;
+        }
         #[cfg(target_os = "ios")]
         {
-            if let Some(a) = keychain::load() {
+            // A failed Keychain delete must not revive an old account or its
+            // GitHub token. Also block the legacy plaintext migration here.
+            if keychain::signed_out() {
+                return None;
+            }
+            if let Some(a) = keychain::load(&mut session) {
                 return Some(a);
             }
             if keychain::locked() {
@@ -338,46 +364,58 @@ impl AccountStore {
             }
             // One-time migration from the pre-Keychain file store.
             let a = self.load_file()?;
-            if keychain::save(&a).is_ok() {
+            if keychain::save(&a, None).is_ok() {
                 self.clear_file();
+                session.activate(&a);
             }
             Some(a)
         }
         #[cfg(target_os = "android")]
         {
             let bytes = android_account_storage().ok()?.read().ok()??;
-            serde_json::from_slice(&bytes).ok()
+            let account = serde_json::from_slice(&bytes).ok()?;
+            session.restore(&account, &bytes);
+            Some(account)
         }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        self.load_file()
+        {
+            let account = self.load_file();
+            match &account {
+                Some(account) => session.activate(account),
+                None => session.clear(),
+            }
+            account
+        }
     }
     pub fn save(&self, account: &Account) -> std::io::Result<()> {
-        #[cfg(target_os = "ios")]
-        {
-            keychain::save(account)?;
-            self.clear_file();
-            Ok(())
-        }
-        #[cfg(target_os = "android")]
-        {
-            let bytes = serde_json::to_vec(account).map_err(std::io::Error::other)?;
-            android_account_storage()?.write(&bytes)?;
-            self.clear_file();
-            Ok(())
-        }
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        self.save_file(account)
+        crate::github::session().save_account(account, |_login| {
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            {
+                let unavailable = |_| std::io::Error::other("Secure account storage is unavailable.");
+                #[cfg(target_os = "ios")]
+                keychain::save(account, _login).map_err(unavailable)?;
+                #[cfg(target_os = "android")]
+                android_account_storage()
+                    .and_then(|store| store.write(&crate::github::protected_bytes(account, _login)?))
+                    .map_err(unavailable)?;
+                self.clear_file();
+                Ok(())
+            }
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            self.save_file(account)
+        })
     }
     pub fn clear(&self) {
+        let mut session = crate::github::session();
+        session.sign_out();
         clear_warm_target();
         crate::cloud_direct::clear();
+        crate::execution::clear_device();
         #[cfg(target_os = "ios")]
         keychain::clear();
         #[cfg(target_os = "android")]
-        if let Ok(store) = android_account_storage() {
-            if let Err(error) = store.clear() {
-                log::warn!("Android secure account removal failed: {error}");
-            }
+        if android_account_storage().and_then(|store| store.clear()).is_err() {
+            log::warn!("Android secure account removal failed");
         }
         self.clear_file();
     }
@@ -413,6 +451,31 @@ impl AccountStore {
     }
 }
 
+/// Called under the same lock as save/clear. Read the current profile, not
+/// the snapshot the UI captured before the blocking GitHub request.
+pub(crate) fn save_github(
+    account: &Account,
+    login: Option<&crate::github::Login>,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "ios")]
+    {
+        let bytes = keychain::read().map_err(std::io::Error::from_raw_os_error)?;
+        keychain::update(&crate::github::update_protected(&bytes, account, login)?)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let store = android_account_storage()?;
+        let bytes = store.read()?.ok_or(std::io::ErrorKind::NotFound)?;
+        store.write(&crate::github::update_protected(&bytes, account, login)?)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        // Desktop's account.json is not a secure store. Session memory only.
+        let _ = (account, login);
+        Ok(())
+    }
+}
+
 /// iOS Keychain (generic password item) holding the account JSON.
 #[cfg(target_os = "ios")]
 mod keychain {
@@ -428,14 +491,23 @@ mod keychain {
 
     /// errSecInteractionNotAllowed: protected data is not available yet.
     const INTERACTION_NOT_ALLOWED: i32 = -25308;
+    const ITEM_NOT_FOUND: i32 = -25300;
 
-    fn read() -> Result<Vec<u8>, i32> {
+    fn sign_out_marker() -> std::path::PathBuf {
+        super::AccountStore::default_location().path.with_extension("signed-out")
+    }
+
+    pub(super) fn signed_out() -> bool {
+        sign_out_marker().try_exists().unwrap_or(true)
+    }
+
+    pub(super) fn read() -> Result<Vec<u8>, i32> {
         get_generic_password(SERVICE, ACCOUNT).map_err(|e| e.code())
     }
     pub fn locked() -> bool {
         matches!(read(), Err(INTERACTION_NOT_ALLOWED))
     }
-    pub fn load() -> Option<Account> {
+    pub fn load(session: &mut crate::github::Session) -> Option<Account> {
         let bytes = read().ok()?;
         let account: Account = serde_json::from_slice(&bytes).ok()?;
         // Items written before this fix used the default WhenUnlocked class,
@@ -449,11 +521,33 @@ mod keychain {
             let _ = std::fs::create_dir_all(marker.parent().unwrap());
             let _ = std::fs::write(&marker, b"1");
         }
+        session.restore(&account, &bytes);
         Some(account)
     }
-    pub fn save(account: &Account) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec(account).map_err(std::io::Error::other)?;
-        write(&bytes)
+    pub fn save(account: &Account, login: Option<&crate::github::Login>) -> std::io::Result<()> {
+        write(&crate::github::protected_bytes(account, login)?)?;
+        // Never clear a sign-out marker on load, migration of an old Keychain
+        // item, or a GitHub edit. Only a new durable sign-in can re-enable it.
+        match std::fs::remove_file(sign_out_marker()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+    // A GitHub edit must neither replace the account item nor change its
+    // protection. SecItemUpdate fails if the sign-in has disappeared.
+    pub(super) fn update(bytes: &[u8]) -> std::io::Result<()> {
+        use core_foundation::data::CFData;
+        use security_framework::item::{
+            ItemClass, ItemSearchOptions, ItemUpdateOptions, ItemUpdateValue, update_item,
+        };
+        let mut query = ItemSearchOptions::new();
+        query
+            .class(ItemClass::generic_password())
+            .service(SERVICE)
+            .account(ACCOUNT);
+        let mut changes = ItemUpdateOptions::new();
+        changes.set_value(ItemUpdateValue::Data(CFData::from_buffer(bytes)));
+        update_item(&query, &changes).map_err(|e| std::io::Error::other(e.to_string()))
     }
     fn write(bytes: &[u8]) -> std::io::Result<()> {
         let mut options = PasswordOptions::new_generic_password(SERVICE, ACCOUNT);
@@ -469,7 +563,20 @@ mod keychain {
             .map_err(|e| std::io::Error::other(e.to_string()))
     }
     pub fn clear() {
-        let _ = delete_generic_password(SERVICE, ACCOUNT);
+        // Record intent outside Keychain before deleting. A transient platform
+        // failure or interrupted clear must not re-enable the previous login.
+        let marker = sign_out_marker();
+        let marked = std::fs::create_dir_all(marker.parent().unwrap())
+            .and_then(|_| std::fs::write(&marker, b"1"));
+        if let Err(error) = delete_generic_password(SERVICE, ACCOUNT)
+            && error.code() != ITEM_NOT_FOUND
+            && update(br#"{"signed_out":true}"#).is_err()
+        {
+            log::warn!("Keychain account removal failed");
+            if marked.is_err() {
+                log::warn!("Could not persist sign-out marker");
+            }
+        }
     }
 }
 
@@ -491,13 +598,16 @@ pub fn account_from_jcode_config() -> Option<Account> {
     let api_base = get("JCODE_API_BASE")
         .filter(|b| b.starts_with("https://"))
         .unwrap_or_else(|| DEFAULT_API_BASE.into());
-    Some(Account {
+    let account = Account {
         given_name: None,
         name: None,
         api_key,
         email: get("JCODE_ACCOUNT_EMAIL"),
         api_base: api_base.trim_end_matches('/').into(),
-    })
+    };
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    crate::github::session().activate(&account);
+    Some(account)
 }
 
 /// Mails a 6-digit code. Returns the login token for `verify_login`.
@@ -1466,6 +1576,8 @@ mod tests {
 
     #[test]
     fn cloud_client_uses_compatible_protocol_identity() {
+        assert_eq!(sdk_client_name().split('/').collect::<Vec<_>>(),
+                   [CLIENT_NAME, env!("CARGO_PKG_VERSION"), "video_attachments_v1"]);
         assert_eq!(client().client_name, "jcode-cli");
         assert_eq!(client().api_base, DEFAULT_API_BASE);
         let account = Account {

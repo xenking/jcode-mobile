@@ -5,11 +5,14 @@ import android.app.*;
 import android.content.*;
 import android.content.pm.*;
 import android.content.res.Configuration;
+import android.content.res.TypedArray;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.database.ContentObserver;
 import android.graphics.*;
 import android.media.*;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.*;
 import android.provider.*;
@@ -19,6 +22,8 @@ import org.json.*;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.security.KeyStore;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -27,21 +32,35 @@ import javax.crypto.spec.GCMParameterSpec;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.AtomicFile;
+import android.widget.ImageButton;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 /** Platform services only. All application widgets and rendering remain in GPUI. */
 public final class AndroidServices {
     private final Activity activity;
-    private static final int MEDIA = 4301, MIC = 4302, NOTIFICATIONS = 4303;
+    private static final int MIC = 4302, NOTIFICATIONS = 4303;
     private static final int MAX_BYTES = 12 * 1024 * 1024;
-    private static final int MAX_VIDEO_BYTES = 16 * 1024 * 1024;
+    private static final int SYNC_PHOTO_BYTES = 240 * 1024;
+    private static final int MAX_VIDEO_BYTES = VideoTranscode.MAX_BYTES;
+    private static final int SYNC_BYTES = 1024 * 1024;
+    private static final int MAX_FILE_BYTES = 64 * 1024;
+    // Keep in sync with crate::media::Source.
+    private static final int CAMERA = 0, LIBRARY = 1, FILES = 2;
     private volatile boolean picking;
-    private int mediaLimit;
+    private volatile long mediaRequest;
+    private int mediaResultCode = -1;
+    private volatile boolean mediaLocal;
+    private volatile PickBatch mediaBatch;
+    private int mediaLimit, mediaSource, videoBytes;
+    private AlertDialog cameraModes;
     private Uri cameraUri;
     private File cameraFile;
     private AudioRecord recorder;
+    private final AtomicReference<AttachmentVideo> video = new AtomicReference<>();
     private volatile boolean foreground;
+    private final NetworkPath networkPath = new NetworkPath();
     private boolean observingSettings;
     private final ContentObserver animationSettings = new ContentObserver(new Handler(Looper.getMainLooper())) {
         @Override public void onChange(boolean selfChange) {
@@ -51,10 +70,25 @@ public final class AndroidServices {
     private static final Object ACCOUNT_LOCK = new Object();
     private static final String ACCOUNT_KEY = "jcode.accounts.aes-gcm.v1";
     private static final int MAX_ACCOUNT = 1024 * 1024;
-    public AndroidServices(Activity activity) { this.activity = activity; nativeInit(); }
+    private final InlineHtmlPicker htmlPicker;
+    private final InlineHtml previews;
+    private final InlineHtmlSurfaces surfaces;
+    public AndroidServices(Activity activity) {
+        this.activity = activity;
+        htmlPicker = new InlineHtmlPicker(activity);
+        previews = new InlineHtml(activity, htmlPicker, this::nativeHtmlFrame);
+        surfaces = new InlineHtmlSurfaces(activity, htmlPicker, AndroidServices::nativeHtmlSurface);
+        nativeInit();
+    }
+    private native void nativeHtmlFrame(long request, byte[] png);
+    private static native void nativeHtmlSurface(long id, int kind, float x, float y);
+    public boolean supportsInlineHtml(String unused) { return InlineHtml.available(); }
+    public boolean inlineHtml(String payload) { return previews.open(payload); }
+    public boolean inlineHtmlSurfaces(String json) { return surfaces.update(json); }
     private native void nativeInit();
-    private native void nativeMedia(int status, byte[] data, String mediaType);
+    private native void nativeMedia(long request, int status, byte[] data, String mimeOrName);
     private native void nativeResume(String url);
+    private static native void nativeNetworkUnavailable(boolean unavailable);
     private native void nativeSettingsChanged();
     private native void nativeReply(String session, String text);
 
@@ -70,8 +104,11 @@ public final class AndroidServices {
     }
     public void onResume(Intent intent) {
         foreground = true;
+        previews.setPaused(false);
+        surfaces.setPaused(false);
         TurnKeepAliveService.checkLease(activity);
         observeSettings();
+        networkPath.start(activity);
         // Handle SEND before RemoteInput or data deep links. Rejected payloads
         // must never fall through into an attacker-supplied auto-send URL.
         if (intent != null && Intent.ACTION_SEND.equals(intent.getAction())) {
@@ -87,8 +124,22 @@ public final class AndroidServices {
         // Consume launch/new Intents exactly once, not every foreground transition.
         if (intent != null) intent.setData(null);
     }
-    public void onPause() { foreground = false; stopObservingSettings(); audioStop(); }
-    public void onDestroy() { foreground = false; TurnKeepAliveService.cancel(activity); stopObservingSettings(); audioStop(); cleanupCamera(); }
+    public void onPause() {
+        foreground = false;
+        networkPath.stop();
+        previews.setPaused(true);
+        surfaces.setPaused(true);
+        closeVideo(); stopObservingSettings(); audioStop();
+    }
+    public void onDestroy() { foreground = false; TurnKeepAliveService.cancel(activity);
+        networkPath.stop();
+        closeVideo();
+        surfaces.closeAll();
+        previews.closeAll();
+        stopObservingSettings(); audioStop();
+        if (picking) finishMedia(mediaRequest, 2);
+        else cleanupCamera();
+    }
     public boolean keepAlive(String busy) {
         if (!"true".equals(busy) && !"false".equals(busy)) return false;
         return ui(() -> TurnKeepAliveService.update(activity, "true".equals(busy), foreground));
@@ -114,6 +165,64 @@ public final class AndroidServices {
         activity.getContentResolver().unregisterContentObserver(animationSettings);
         observingSettings = false;
     }
+
+    // Lifecycle and callbacks share the main looper. The registered callback
+    // holds only this static helper and the application service, not an Activity.
+    private static final class NetworkPath {
+        private static final long HANDOFF_GRACE_MS = 100;
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private ConnectivityManager manager;
+        private ConnectivityManager.NetworkCallback callback;
+        private Network current;
+        private final Runnable lost = () -> {
+            if (current == null) return;
+            // A replacement may already be active even if its onAvailable
+            // isn't queued yet. Recheck outside the network callback.
+            try { current = manager.getActiveNetwork(); }
+            catch (RuntimeException unavailable) { return; } // Unknown is not offline.
+            if (current == null) nativeNetworkUnavailable(true);
+        };
+
+        void start(Context context) {
+            if (callback != null) return; // onNewIntent can also call onResume.
+            try {
+                manager = context.getApplicationContext().getSystemService(ConnectivityManager.class);
+                if (manager == null) { nativeNetworkUnavailable(false); return; }
+                ConnectivityManager.NetworkCallback next = new ConnectivityManager.NetworkCallback() {
+                    @Override public void onAvailable(Network network) {
+                        if (callback != this) return;
+                        main.removeCallbacks(lost);
+                        if (current == null) nativeNetworkUnavailable(false);
+                        current = network;
+                    }
+                    @Override public void onLost(Network network) {
+                        // Android can still return the lost network for several
+                        // milliseconds. Let the snapshot settle or a handoff cancel it.
+                        if (callback == this && network.equals(current)) main.postDelayed(lost, HANDOFF_GRACE_MS);
+                    }
+                };
+                manager.registerDefaultNetworkCallback(next, main);
+                callback = next;
+                // No initial callback is guaranteed when starting offline.
+                current = manager.getActiveNetwork();
+                nativeNetworkUnavailable(current == null);
+            } catch (RuntimeException unavailable) {
+                stop();
+                nativeNetworkUnavailable(false); // Unknown is not offline.
+            }
+        }
+
+        void stop() {
+            if (callback == null) return;
+            ConnectivityManager.NetworkCallback old = callback;
+            callback = null;
+            current = null;
+            main.removeCallbacks(lost);
+            try { manager.unregisterNetworkCallback(old); }
+            catch (RuntimeException ignored) { /* Late callbacks are fenced by identity. */ }
+        }
+    }
+
     public boolean shareText(String text) {
         return ui(() -> {
             Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
@@ -153,9 +262,17 @@ public final class AndroidServices {
         return generator.generateKey();
     }
     private byte[] accountAad() { return (activity.getPackageName() + ":accounts:v1").getBytes(java.nio.charset.StandardCharsets.UTF_8); }
+    private static File signOutMarker(AtomicFile file) {
+        return new File(file.getBaseFile().getParentFile(), "accounts.signed-out");
+    }
     public byte[] accountRead() throws Exception {
+        return readAccount(false);
+    }
+    private byte[] readAccount(boolean verifyingWrite) throws Exception {
         synchronized (ACCOUNT_LOCK) {
             AtomicFile file = accountFile();
+            // A blocked or interrupted clear must never reactivate an old account.
+            if (!verifyingWrite && !java.nio.file.Files.notExists(signOutMarker(file).toPath())) return null;
             if (!file.getBaseFile().exists() && !new File(file.getBaseFile().getPath() + ".bak").exists()) return null;
             byte[] blob;
             try (FileInputStream in = file.openRead(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
@@ -189,18 +306,29 @@ public final class AndroidServices {
                 out.getFD().sync();
                 file.finishWrite(out);
                 out = null;
-                if (!Arrays.equals(accountRead(), plain)) throw new IOException("Encrypted account write verification failed");
+                if (!Arrays.equals(readAccount(true), plain)) throw new IOException("Encrypted account write verification failed");
+                java.nio.file.Files.deleteIfExists(signOutMarker(file).toPath());
             } catch (Exception error) { if (out != null) file.failWrite(out); throw error; }
         }
     }
     public void accountClear() throws Exception {
         new Handler(Looper.getMainLooper()).post(() -> TurnKeepAliveService.cancel(activity));
         synchronized (ACCOUNT_LOCK) {
-            KeyStore store = KeyStore.getInstance("AndroidKeyStore"); store.load(null);
-            if (store.containsAlias(ACCOUNT_KEY)) store.deleteEntry(ACCOUNT_KEY);
-            if (store.containsAlias(ACCOUNT_KEY)) throw new java.security.KeyStoreException("Cannot remove account encryption key");
-            AtomicFile file = accountFile(); file.delete();
-            if (file.getBaseFile().exists() || new File(file.getBaseFile().getPath() + ".bak").exists()) throw new IOException("Cannot remove encrypted account data");
+            // Attempt all three actions even when the filesystem or Keystore
+            // is unavailable. The empty marker is independent of the AES key.
+            try {
+                AtomicFile file = accountFile();
+                try {
+                    signOutMarker(file).createNewFile();
+                } finally {
+                    file.delete();
+                    if (file.getBaseFile().exists() || new File(file.getBaseFile().getPath() + ".bak").exists()) throw new IOException("Cannot remove encrypted account data");
+                }
+            } finally {
+                KeyStore store = KeyStore.getInstance("AndroidKeyStore"); store.load(null);
+                if (store.containsAlias(ACCOUNT_KEY)) store.deleteEntry(ACCOUNT_KEY);
+                if (store.containsAlias(ACCOUNT_KEY)) throw new java.security.KeyStoreException("Cannot remove account encryption key");
+            }
         }
     }
     public boolean openUrl(String url) {
@@ -223,37 +351,116 @@ public final class AndroidServices {
     public boolean isLight() { return (activity.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES; }
     public boolean reduceMotion() { return Settings.Global.getFloat(activity.getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f; }
 
-    public boolean pick(boolean camera, int limit) {
+    // Rust passes a private JNI copy of a validated clip from its send worker.
+    public byte[] videoSheet(byte[] bytes) {
+        if (bytes == null || bytes.length == 0 || bytes.length > MAX_VIDEO_BYTES
+                || Build.VERSION.SDK_INT < 27 || Looper.myLooper() == Looper.getMainLooper()) return null;
+        return VideoSheet.make(bytes);
+    }
+
+    public boolean playVideo(byte[] bytes) {
+        if (!foreground || bytes == null || bytes.length == 0 || bytes.length > MAX_VIDEO_BYTES) return false;
+        // Reserve before posting. Neither a second tap nor a late callback can
+        // open another dialog or dismiss the next session's player.
+        AttachmentVideo next = new AttachmentVideo(bytes);
+        if (!video.compareAndSet(null, next)) return true;
+        activity.runOnUiThread(() -> {
+            if (video.get() != next) return;
+            if (!foreground || activity.isFinishing() || activity.isDestroyed()) { closeVideo(); return; }
+            next.show(activity, () -> video.compareAndSet(next, null));
+        });
+        return true;
+    }
+    public void closeVideo() {
+        AttachmentVideo current = video.getAndSet(null);
+        if (current != null) activity.runOnUiThread(current::close);
+    }
+
+    public boolean pick(long request, int source, int limit, boolean local) {
+        return pick(request, source, limit, local, local ? SYNC_BYTES : MAX_VIDEO_BYTES);
+    }
+    static int videoBudget(boolean local, int remaining) {
+        return local ? Math.max(0, Math.min(remaining, SYNC_BYTES)) : MAX_VIDEO_BYTES;
+    }
+    static int recordingSeconds(boolean local, int remaining) {
+        int room = videoBudget(local, remaining);
+        if (room < VideoTranscode.MIN_BYTES) return 0;
+        return local ? Math.max(1, room * 20 / SYNC_BYTES) : 90;
+    }
+    public boolean pick(long request, int source, int limit, boolean local, int remaining) {
         return ui(() -> {
-            if (picking) return false;
-            Intent intent;
-            if (camera) {
-                intent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
-                if (intent.resolveActivity(activity.getPackageManager()) == null) return false;
-                prepareCameraOutput();
-                intent.putExtra(MediaStore.EXTRA_OUTPUT, cameraUri);
-                intent.setClipData(ClipData.newRawUri("camera", cameraUri));
-                intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } else {
-                intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
-                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/mp4", "video/x-m4v", "video/quicktime", "video/mov", "video/webm"});
-                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, limit > 1);
-            }
+            if (picking || limit <= 0 || (source != CAMERA && source != LIBRARY && source != FILES)) return false;
+            mediaSource = source;
             mediaLimit = Math.max(1, Math.min(limit, 4));
+            mediaRequest = request;
+            mediaLocal = local;
+            videoBytes = videoBudget(local, remaining);
             picking = true;
             try {
-                activity.startActivityForResult(intent, MEDIA);
-                if (camera) android.util.Log.i("jcode", "Camera capture launched with private granted output");
+                if (source == CAMERA) {
+                    chooseCapture(request);
+                } else {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+                    if (source == LIBRARY) intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                            new String[]{"image/*", "video/mp4", "video/x-m4v", "video/quicktime", "video/mov", "video/webm"});
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, mediaLimit > 1);
+                    launchPicker(intent);
+                }
                 return true;
-            }
-            catch (RuntimeException e) {
-                picking = false; cleanupCamera();
-                if (camera) android.util.Log.w("jcode", "Camera launch failed: " + e.getClass().getSimpleName());
+            } catch (IOException | RuntimeException e) {
+                mediaResultCode = -1; picking = false; cleanupCamera();
+                android.util.Log.w("jcode", "Picker launch failed: " + e.getClass().getSimpleName());
                 return false;
             }
         });
     }
-    private void prepareCameraOutput() throws IOException {
+    private void launchPicker(Intent intent) {
+        // Reserve an activity-result range distinct from permission codes.
+        mediaResultCode = 0x4000 | (int)(mediaRequest & 0x3fff);
+        activity.startActivityForResult(intent, mediaResultCode);
+    }
+    private void chooseCapture(long request) throws IOException {
+        PackageManager pm = activity.getPackageManager();
+        boolean photo = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(pm) != null;
+        boolean video = recordingSeconds(mediaLocal, videoBytes) > 0
+                && new Intent(MediaStore.ACTION_VIDEO_CAPTURE).resolveActivity(pm) != null;
+        if (!photo && !video) throw new ActivityNotFoundException();
+        if (!photo || !video) { launchCamera(video); return; }
+
+        // A chooser merging two capture intents can expose both grants. Choose
+        // the mode first, then create and grant exactly one private output.
+        AlertDialog.Builder dialog = new AlertDialog.Builder(activity);
+        LinearLayout modes = new LinearLayout(dialog.getContext());
+        addCaptureMode(modes, request, false);
+        addCaptureMode(modes, request, true);
+        cameraModes = dialog.setView(modes).setOnCancelListener(ignored -> finishMedia(request, 2)).show();
+    }
+    private void addCaptureMode(LinearLayout modes, long request, boolean video) {
+        ImageButton button = new ImageButton(modes.getContext(), null, android.R.attr.borderlessButtonStyle);
+        button.setContentDescription(video ? "Record video" : "Take photo");
+        button.setImageResource(video ? android.R.drawable.presence_video_online : android.R.drawable.ic_menu_camera);
+        TypedArray theme = modes.getContext().obtainStyledAttributes(new int[]{android.R.attr.colorControlNormal});
+        try { button.setImageTintList(theme.getColorStateList(0)); }
+        finally { theme.recycle(); }
+        button.setScaleType(ImageButton.ScaleType.FIT_CENTER);
+        float density = modes.getResources().getDisplayMetrics().density;
+        int pad = Math.round(20 * density);
+        button.setPadding(pad, pad, pad, pad);
+        modes.addView(button, new LinearLayout.LayoutParams(0, Math.round(76 * density), 1));
+        button.setOnClickListener(ignored -> {
+            if (!currentMedia(request) || cameraModes == null) return;
+            cameraModes.dismiss(); cameraModes = null;
+            try { launchCamera(video); }
+            catch (IOException | RuntimeException e) { finishMedia(request, 3); }
+        });
+    }
+    private void launchCamera(boolean video) throws IOException {
+        launchPicker(prepareCameraOutput(video));
+        android.util.Log.i("jcode", "Camera capture launched with private granted output");
+    }
+    private Intent prepareCameraOutput(boolean video) throws IOException {
+        int seconds = recordingSeconds(mediaLocal, videoBytes);
+        if (video && seconds == 0) throw new IOException("No room for video");
         // IS_PENDING MediaStore rows are owner-only, even with a URI grant:
         // external camera apps cannot write them. Keep captures private on all
         // API versions and grant only this non-exported provider's exact URI.
@@ -261,10 +468,23 @@ public final class AndroidServices {
         if (cache == null) throw new IOException("Camera cache unavailable");
         File directory = new File(cache, "camera");
         if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Camera cache unavailable");
-        cameraFile = File.createTempFile("camera-", ".jpg", directory);
+        cameraFile = File.createTempFile("camera-", video ? ".mp4" : ".jpg", directory);
         cameraUri = new Uri.Builder().scheme("content").authority(activity.getPackageName() + ".attachments").appendPath(cameraFile.getName()).build();
+        Intent intent = new Intent(video ? MediaStore.ACTION_VIDEO_CAPTURE : MediaStore.ACTION_IMAGE_CAPTURE);
+        intent.putExtra(MediaStore.EXTRA_OUTPUT, cameraUri);
+        if (video) {
+            // This is room for a raw camera file, not the upload budget.
+            // Camera apps can ignore either hint. Enforce actual byte caps
+            // when staging, encoding and admitting the result into the draft.
+            intent.putExtra(MediaStore.EXTRA_DURATION_LIMIT, seconds);
+            intent.putExtra(MediaStore.EXTRA_SIZE_LIMIT, mediaLocal ? 64L * 1024 * 1024 : VideoInput.MAX_SOURCE_BYTES);
+        }
+        intent.setClipData(ClipData.newRawUri("camera", cameraUri));
+        intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        return intent;
     }
     private void cleanupCamera() {
+        if (cameraModes != null) { cameraModes.dismiss(); cameraModes = null; }
         Uri uri = cameraUri; cameraUri = null;
         File file = cameraFile; cameraFile = null;
         if (uri != null) {
@@ -273,67 +493,200 @@ public final class AndroidServices {
         }
         if (file != null && file.exists() && !file.delete()) android.util.Log.w("jcode", "Camera temporary file cleanup failed");
     }
-    public boolean onActivityResult(int request, int result, Intent data) {
-        if (request != MEDIA) return false;
+    private boolean currentMedia(long request) { return picking && mediaRequest == request; }
+
+    // Only a multi-item computer draft shares a byte allowance. GPUI knows
+    // which items actually entered the owning tab, including a parked tab.
+    // Never wait on the activity or GPUI thread, or reuse an old pick's reply.
+    static final class PickBatch {
+        private final long request;
+        private final ArrayBlockingQueue<Integer> room = new ArrayBlockingQueue<>(1);
+
+        PickBatch(long request) { this.request = request; }
+        void advance(long id, int remaining) {
+            if (id == request) room.offer(videoBudget(true, remaining));
+        }
+        void cancel() { room.offer(-1); }
+        int next(long timeoutMs) {
+            try {
+                Integer bytes = room.poll(timeoutMs, TimeUnit.MILLISECONDS);
+                return bytes == null ? -1 : bytes;
+            } catch (InterruptedException canceled) { Thread.currentThread().interrupt(); return -1; }
+        }
+    }
+    public void advancePick(long request, int remaining) {
+        PickBatch batch = mediaBatch;
+        if (batch != null) batch.advance(request, remaining);
+    }
+
+    // Activity thread only. Never let cleanup from a canceled provider read
+    // revoke the grant or release the picker belonging to a newer request.
+    private void finishMedia(long request, int status) {
+        if (!currentMedia(request)) return;
+        picking = false;
+        if (mediaBatch != null) { mediaBatch.cancel(); mediaBatch = null; }
+        mediaResultCode = -1;
+        cleanupCamera();
+        nativeMedia(request, status, null, null);
+    }
+    public void cancelMedia(long request) {
+        activity.runOnUiThread(() -> {
+            if (!currentMedia(request)) return;
+            int code = mediaResultCode;
+            finishMedia(request, 2);
+            if (code >= 0) {
+                try { activity.finishActivity(code); }
+                catch (RuntimeException ignored) { /* Late activity results are fenced too. */ }
+            }
+        });
+    }
+    public boolean onActivityResult(int requestCode, int result, Intent data) {
+        if (htmlPicker.result(requestCode, result, data)) return true;
+        if (!picking || mediaResultCode < 0 || requestCode != mediaResultCode) return false;
+        mediaResultCode = -1; // Ignore duplicate replies while decoding.
+        final long request = mediaRequest;
         final boolean camera = cameraUri != null;
+        final boolean files = mediaSource == FILES;
+        final int maxVideo = videoBytes;
         if (camera) android.util.Log.i("jcode", "Camera activity result=" + result + ", outputBytes=" + (cameraFile == null ? 0 : cameraFile.length()));
-        if (result != Activity.RESULT_OK) { picking = false; cleanupCamera(); nativeMedia(2, null, null); return true; }
+        if (result != Activity.RESULT_OK) { finishMedia(request, 2); return true; }
         ArrayList<Uri> uris = new ArrayList<>();
+        boolean overflow = false;
         if (cameraUri != null) uris.add(cameraUri);
         else if (data != null && data.getClipData() != null) {
             ClipData clip = data.getClipData();
-            for (int i = 0; i < Math.min(mediaLimit, clip.getItemCount()); i++) uris.add(clip.getItemAt(i).getUri());
+            // A repeated provider result must not crowd a different clip out
+            // of the available slots. Bound work on untrusted picker results.
+            int i = 0;
+            for (; i < Math.min(32, clip.getItemCount()); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uris.contains(uri)) continue;
+                if (uris.size() == mediaLimit) break;
+                uris.add(uri);
+            }
+            overflow = i < clip.getItemCount();
         } else if (data != null && data.getData() != null) uris.add(data.getData());
+        final boolean skipped = overflow;
+        final PickBatch batch = mediaLocal && uris.size() > 1 ? new PickBatch(request) : null;
+        mediaBatch = batch;
         new Thread(() -> {
             boolean failed = uris.isEmpty();
-            for (Uri uri : uris) {
-                try {
-                    if (!camera) {
-                        if (uri == null || !ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) throw new IOException("Invalid document");
-                        String mime = activity.getContentResolver().getType(uri);
-                        if (mime == null) throw new IOException("Unknown document type");
-                        if (!mime.startsWith("image/")) {
-                            deliverVideo(uri, mime);
-                            continue;
-                        }
-                    }
-                    byte[] bytes = jpeg(uri);
-                    nativeMedia(0, bytes, "image/jpeg");
-                    if (camera) android.util.Log.i("jcode", "Camera JPEG delivered to native media, bytes=" + bytes.length);
+            for (int i = 0; i < uris.size(); i++) {
+                int room = batch != null && i > 0 ? batch.next(30_000) : maxVideo;
+                if (!currentMedia(request)) return;
+                if (room < 0) {
+                    activity.runOnUiThread(() -> finishMedia(request, 3));
+                    return;
                 }
-                catch (Exception | OutOfMemoryError e) { failed = true; android.util.Log.w("jcode", "Cannot read media: " + e.getClass().getSimpleName()); }
+                Uri uri = uris.get(i);
+                int unreadable = files ? 10 : 6;
+                try {
+                    if (uri == null || !ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) throw new IOException("Invalid document");
+                    String type = activity.getContentResolver().getType(uri);
+                    String mime = mediaMime(type, files);
+                    String name = null;
+                    if (mime == null && (type == null || type.isEmpty() || "application/octet-stream".equals(type))) {
+                        // Files providers often give a MOV the generic binary
+                        // type. Route by display suffix, never by opening a path.
+                        name = displayName(uri);
+                        mime = videoName(name);
+                    }
+                    if ("image/jpeg".equals(mime)) {
+                        unreadable = 6;
+                        byte[] bytes = jpeg(uri);
+                        if (!currentMedia(request)) return;
+                        nativeMedia(request, 0, bytes, mime);
+                        if (camera) android.util.Log.i("jcode", "Camera JPEG delivered to native media, bytes=" + bytes.length);
+                    } else if (mime != null) {
+                        unreadable = 5;
+                        deliverVideo(request, uri, mime, camera, room, batch == null ? 1 : uris.size() - i);
+                    } else if (files) {
+                        deliverFile(request, uri, name != null ? name : displayName(uri));
+                    } else {
+                        unreadable = 5;
+                        throw new IOException("Unsupported media type");
+                    }
+                }
+                catch (Exception | OutOfMemoryError e) {
+                    if (!currentMedia(request)) return;
+                    failed = true;
+                    nativeMedia(request, unreadable, null, null);
+                    android.util.Log.w("jcode", "Cannot read media: " + e.getClass().getSimpleName());
+                }
             }
-            cleanupCamera(); picking = false;
-            nativeMedia(failed ? 3 : 1, null, null);
-            if (camera) android.util.Log.i("jcode", "Camera media completion=" + (failed ? "unavailable" : "done"));
+            final boolean cameraFailed = failed;
+            activity.runOnUiThread(() -> {
+                if (!currentMedia(request)) return;
+                // This notice isn't an item. Don't let it acknowledge the
+                // first result before GPUI has checked that actual attachment.
+                if (skipped) nativeMedia(request, 7, null, null);
+                finishMedia(request, uris.isEmpty() ? 3 : 1);
+                if (camera) android.util.Log.i("jcode", "Camera media completion=" + (cameraFailed ? "unavailable" : "done"));
+            });
         }, "jcode-media").start();
         return true;
     }
-    // Never trust a provider's reported length or ask ImageDecoder for a video frame.
-    private void deliverVideo(Uri uri, String mime) throws IOException {
+    // Return the normalized output MIME, or null for a non-media document.
+    // Keep image/* library support without treating e.g. an SVG file as a photo.
+    static String mediaMime(String type, boolean files) {
+        if (type == null) return null;
+        int params = type.indexOf(';');
+        String mime = (params < 0 ? type : type.substring(0, params)).trim().toLowerCase(Locale.ROOT);
         switch (mime) {
-            case "video/x-m4v": mime = "video/mp4"; break;
-            case "video/mov": mime = "video/quicktime"; break;
-            case "video/mp4": case "video/quicktime": case "video/webm": break;
-            default: nativeMedia(5, null, null); return;
-        }
-        try (InputStream in = activity.getContentResolver().openInputStream(uri)) {
-            if (in == null) throw new IOException("Unreadable video");
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf, 0, Math.min(buf.length, MAX_VIDEO_BYTES + 1 - out.size()))) != -1) {
-                if (out.size() + n > MAX_VIDEO_BYTES) {
-                    nativeMedia(4, null, null);
-                    return;
-                }
-                out.write(buf, 0, n);
-            }
-            if (out.size() == 0) nativeMedia(5, null, null);
-            else nativeMedia(0, out.toByteArray(), mime);
+            case "video/x-m4v": return "video/mp4";
+            case "video/mov": return "video/quicktime";
+            case "video/mp4": case "video/quicktime": case "video/webm": return mime;
+            case "image/jpeg": case "image/jpg": case "image/png": case "image/webp":
+            case "image/gif": case "image/heif": case "image/heic": case "image/avif":
+            case "image/bmp": case "image/x-ms-bmp": return "image/jpeg";
+            default: return !files && mime.startsWith("image/") ? "image/jpeg" : null;
         }
     }
+    static String videoName(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
+        if (lower.endsWith(".mov")) return "video/quicktime";
+        if (lower.endsWith(".webm")) return "video/webm";
+        return null;
+    }
+    private String displayName(Uri uri) {
+        String[] columns = {OpenableColumns.DISPLAY_NAME};
+        try (Cursor cursor = activity.getContentResolver().query(uri, columns, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                String name = cursor.getString(cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME));
+                if (name != null && !name.trim().isEmpty()) return name;
+            }
+        } catch (RuntimeException ignored) { /* Display names are optional. Never use the URI as a name. */ }
+        return "attachment";
+    }
+    private void deliverVideo(long request, Uri uri, String mime, boolean camera, int maxVideo, int selectionsLeft) throws IOException {
+        if (!currentMedia(request)) return;
+        VideoInput clip = maxVideo <= 0 ? null : VideoInput.read(activity.getCacheDir(), mime,
+                maxVideo, selectionsLeft, camera, () -> currentMedia(request), activity.getContentResolver().openInputStream(uri));
+        if (!currentMedia(request)) return;
+        if (clip == null) nativeMedia(request, 4, null, null);
+        else if (clip.bytes.length == 0) nativeMedia(request, 5, null, null);
+        else nativeMedia(request, 0, clip.bytes, clip.callbackMime());
+    }
+    private void deliverFile(long request, Uri uri, String name) throws IOException {
+        if (!currentMedia(request)) return;
+        byte[] bytes;
+        try (InputStream in = activity.getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("Unreadable document");
+            bytes = readBounded(in, MAX_FILE_BYTES, () -> currentMedia(request));
+        }
+        if (!currentMedia(request)) return;
+        if (bytes == null) nativeMedia(request, 9, null, null);
+        else nativeMedia(request, 8, bytes, name);
+    }
+    // Provider lengths and camera size hints are not authoritative. Probe
+    // exactly one byte past the limit, and never retain an oversized payload.
+    static byte[] readBounded(InputStream in, int limit, BooleanSupplier current) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        return VideoInput.copy(in, out, limit, current) < 0 ? out.toByteArray() : null;
+    }
     private byte[] jpeg(Uri uri) throws IOException {
+        final boolean local = mediaLocal;
         Bitmap bitmap;
         if (Build.VERSION.SDK_INT >= 28) {
             bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(activity.getContentResolver(), uri), (decoder, info, source) -> {
@@ -372,16 +725,36 @@ public final class AndroidServices {
             }
         }
         if (bitmap == null) throw new IOException("Unreadable image");
+        // Match the iOS and paste budget on computer-sync drafts. Cloud
+        // photos keep their higher resolution and independent byte limit.
         int edge = Math.max(bitmap.getWidth(), bitmap.getHeight());
-        if (edge > 2048) {
-            Bitmap scaled = Bitmap.createScaledBitmap(bitmap, Math.max(1, bitmap.getWidth() * 2048 / edge), Math.max(1, bitmap.getHeight() * 2048 / edge), true);
-            if (scaled != bitmap) bitmap.recycle();
-            bitmap = scaled;
-        }
+        int maxSide = local ? 1440 : 2048;
+        int maxBytes = local ? SYNC_PHOTO_BYTES : MAX_BYTES;
+        int[] qualities = local ? new int[]{78, 58, 45} : new int[]{88, 78};
         try {
+            if (edge > maxSide || bitmap.hasAlpha()) {
+                int width = Math.max(1, bitmap.getWidth() * Math.min(maxSide, edge) / edge);
+                int height = Math.max(1, bitmap.getHeight() * Math.min(maxSide, edge) / edge);
+                Bitmap opaque = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(opaque);
+                canvas.drawColor(Color.WHITE);
+                canvas.drawBitmap(bitmap, null, new Rect(0, 0, width, height), new Paint(Paint.FILTER_BITMAP_FLAG));
+                bitmap.recycle();
+                bitmap = opaque;
+            }
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 88, bytes) || bytes.size() == 0 || bytes.size() > MAX_BYTES) throw new IOException("Image exceeds attachment limit");
-            return bytes.toByteArray();
+            for (int pass = 0; pass < 6; pass++) {
+                for (int quality : qualities) {
+                    bytes.reset();
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, quality, bytes) || bytes.size() == 0) throw new IOException("JPEG encoding failed");
+                    if (bytes.size() <= maxBytes) return bytes.toByteArray();
+                }
+                Bitmap smaller = Bitmap.createScaledBitmap(bitmap, Math.max(1, bitmap.getWidth() * 3 / 4), Math.max(1, bitmap.getHeight() * 3 / 4), true);
+                if (smaller == bitmap) break;
+                bitmap.recycle();
+                bitmap = smaller;
+            }
+            throw new IOException("Image exceeds attachment limit");
         } finally { bitmap.recycle(); }
     }
 
@@ -438,6 +811,7 @@ public final class AndroidServices {
     // Account-wide local agent notifications. Keep syncLive below for legacy callers.
     private static final String AGENT_CHILD_PREFIX = "agents.session.", AGENT_GROUP = "jcode.agents";
     private static final int MAX_AGENTS = 6, MAX_AGENT_JSON = 128 * 1024;
+    private static final String[] AGENT_COLUMN_RULERS = {"■□□□", "□■□□", "□□■□", "□□□■"};
     private final Set<String> agentNotificationTags = new HashSet<>();
     private static long agentCount(JSONObject object, String key) throws JSONException {
         long value = object.getLong(key);
@@ -445,8 +819,36 @@ public final class AndroidServices {
         return value;
     }
     private static String agentText(JSONObject object, String key, int limit) {
-        String value = object.optString(key, "").trim();
+        Object raw = object.opt(key);
+        if (!(raw instanceof String)) return "";
+        String value = ((String)raw).trim();
         return value.substring(0, Math.min(value.length(), limit));
+    }
+    private static int agentOrdinal(JSONObject position, String key) {
+        // optInt would coerce strings and truncate fractions or oversized longs.
+        Object raw = position.opt(key);
+        if (!(raw instanceof Integer || raw instanceof Long)) return 0;
+        long value = ((Number)raw).longValue();
+        return value > 0 && value <= 65535 ? (int)value : 0;
+    }
+    private static String agentLocation(JSONObject item) {
+        String origin = agentText(item, "origin", 128);
+        JSONObject position = item.optJSONObject("position");
+        if (position == null || "Cloud".equalsIgnoreCase(origin)) return origin;
+        int display = agentOrdinal(position, "output"), workspace = agentOrdinal(position, "workspace");
+        int column = agentOrdinal(position, "column"), row = agentOrdinal(position, "row");
+        if (display == 0 || workspace == 0 || column == 0 || row == 0) return origin;
+        String ruler = column <= AGENT_COLUMN_RULERS.length ? AGENT_COLUMN_RULERS[column - 1] + " " : "";
+        return "W" + workspace + " D" + display + " · " + ruler + "C" + column + " R" + row
+                + (origin.isEmpty() ? "" : " · " + origin);
+    }
+    private static String agentStatus(JSONObject item, String status) {
+        String label = "waiting".equals(status) ? "Needs input" : "error".equals(status) ? "Failed" : "Running";
+        long total = Math.max(0, Math.min(0xffffffffL, item.optLong("total", 0)));
+        if (total == 0) return label;
+        long done = Math.max(0, Math.min(total, item.optLong("done", 0)));
+        long active = Math.max(0, Math.min(total - done, item.optLong("active", 0)));
+        return label + " · " + done + "/" + total + " todos" + (active > 0 ? " (" + active + " active)" : "");
     }
     private static String agentHeadline(long running, long waiting, long errored) {
         ArrayList<String> parts = new ArrayList<>();
@@ -519,24 +921,22 @@ public final class AndroidServices {
             for (Map.Entry<String, JSONObject> entry : selected.entrySet()) {
                 JSONObject item = entry.getValue();
                 String id = item.getString("id"), status = item.getString("state");
-                String title = agentText(item, "plan", 256);
-                if (title.isEmpty()) title = agentText(item, "title", 256);
-                if (title.isEmpty()) title = "jcode";
-                String detail = "waiting".equals(status) ? "Needs input" : "error".equals(status) ? "Failed" : "Running";
-                String activityDetail = agentText(item, "detail", 512), origin = agentText(item, "origin", 128);
-                if (!activityDetail.isEmpty()) detail += " · " + activityDetail;
-                if (!origin.isEmpty()) detail += " · " + origin;
-                long total = Math.max(0, Math.min(0xffffffffL, item.optLong("total", 0)));
-                long done = Math.max(0, Math.min(total, item.optLong("done", 0)));
-                long active = Math.max(0, Math.min(total - done, item.optLong("active", 0)));
-                if (total > 0) detail += " · " + done + "/" + total + " todos" + (active > 0 ? " (" + active + " active)" : "");
+                String title = agentText(item, "title", 256), plan = agentText(item, "plan", 256);
+                if (title.isEmpty()) title = plan.isEmpty() ? "jcode" : plan;
+                String location = agentLocation(item), detail = agentText(item, "detail", 512);
+                ArrayList<String> lines = new ArrayList<>();
+                lines.add(agentStatus(item, status));
+                if (!location.isEmpty()) lines.add(location);
+                if (!plan.isEmpty() && !plan.equals(title)) lines.add("Plan: " + plan);
+                if (!detail.isEmpty() && !detail.equals(title) && !detail.equals(plan)) lines.add(detail);
                 Intent open = new Intent(activity, activity.getClass()).setAction(Intent.ACTION_VIEW)
                         .setData(Uri.parse("jcode://session/" + Uri.encode(id)))
                         .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                 // Full URI identity distinguishes sessions, including Java hash collisions.
                 PendingIntent pending = PendingIntent.getActivity(activity, 4304, open, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                Notification.Builder builder = agentNotification(publicVersion, false).setContentTitle(title).setContentText(detail)
-                        .setStyle(new Notification.BigTextStyle().bigText(detail)).setContentIntent(pending)
+                Notification.Builder builder = agentNotification(publicVersion, false).setContentTitle(title)
+                        .setContentText(String.join(" · ", lines))
+                        .setStyle(new Notification.BigTextStyle().bigText(String.join("\n", lines))).setContentIntent(pending)
                         .setSortKey(String.format(Locale.ROOT, "%02d", rank++));
                 long since = item.optLong("since", 0), now = System.currentTimeMillis();
                 if (since > 0 && since <= now / 1000) builder.setWhen(since * 1000).setShowWhen(true).setUsesChronometer(true);
@@ -616,7 +1016,7 @@ public final class AndroidServices {
         public boolean onCreate() { return true; }
         private File file(Uri uri) throws FileNotFoundException {
             String name = uri.getLastPathSegment();
-            if (uri.getPathSegments().size() != 1 || name == null || !name.matches("camera-[0-9]+\\.jpg")) throw new FileNotFoundException("Invalid camera URI");
+            if (uri.getPathSegments().size() != 1 || name == null || !name.matches("camera-[0-9]+\\.(jpg|mp4)")) throw new FileNotFoundException("Invalid camera URI");
             File cache = getContext().getCacheDir();
             if (cache == null) throw new FileNotFoundException("Camera cache unavailable");
             File directory = new File(cache, "camera");
@@ -629,11 +1029,15 @@ public final class AndroidServices {
         public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
             int flags = "r".equals(mode) ? ParcelFileDescriptor.MODE_READ_ONLY :
                 ("w".equals(mode) || "wt".equals(mode)) ? ParcelFileDescriptor.MODE_WRITE_ONLY | ParcelFileDescriptor.MODE_TRUNCATE :
-                "rw".equals(mode) ? ParcelFileDescriptor.MODE_READ_WRITE : -1;
+                "rw".equals(mode) ? ParcelFileDescriptor.MODE_READ_WRITE :
+                "rwt".equals(mode) ? ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_TRUNCATE : -1;
             if (flags == -1) throw new FileNotFoundException("Unsupported camera access mode");
             return ParcelFileDescriptor.open(file(uri), flags);
         }
-        public String getType(Uri uri) { return "image/jpeg"; }
+        public String getType(Uri uri) {
+            try { return file(uri).getName().endsWith(".mp4") ? "video/mp4" : "image/jpeg"; }
+            catch (FileNotFoundException e) { return null; }
+        }
         public Cursor query(Uri uri, String[] projection, String selection, String[] args, String sort) {
             try {
                 File file = file(uri);

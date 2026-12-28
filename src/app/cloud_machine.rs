@@ -1,10 +1,9 @@
 // The home stats card is hidden for now; keep the model and its tests.
 #![allow(dead_code)]
 //! Read-only cloud inventory. No credential contents enter the UI or transcript.
-use crate::ink_border::InkBorder;
+use crate::ink_border::{InkBorder, ink_icon};
 use super::*;
 use crate::haptics::{self, Haptic};
-use gpui::svg;
 use jcode_mobile_core::cloud_machine::{self, MachineSnapshot};
 use jcode_mobile_core::cloud_login::{self, LoginStatus};
 
@@ -208,12 +207,7 @@ impl MobileApp {
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .child(
-                        svg()
-                            .path("icons/cloud.svg")
-                            .size(px(13.))
-                            .text_color(t.text_muted),
-                    )
+                    .child(ink_icon("icons/cloud.svg", 13., 13., t.text_muted))
                     .child(
                         label(
                             computer_title(
@@ -277,9 +271,14 @@ impl MobileApp {
     pub(super) fn render_cloud_machine(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.cloud_machine;
         let mut section = div().flex().flex_col().gap(px(10.))
-            .child(label("Cloud machine & saved files", t.text_strong, 13.))
-            .child(label("Inspect your cloud home and GitHub sign-in without showing secret contents. Refresh may wake your machine.", t.text_muted, 11.))
-            .child(outline_button("inspect-cloud-machine", if state.loading { "Checking cloud machine…" } else { "Refresh cloud machine" }, self.account.is_some() && !state.loading, t)
+            .child(label("Your original machine keeps separate files and chats. Opening or refreshing it may wake it.", t.text_secondary, 12.))
+            .child(outline_button("open-original-cloud", "Open original machine", self.account.is_some(), t)
+                .text_size(self.provider_font(14., "Open original machine", 0.)).a11y_text_button()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_original_machine(cx);
+                })))
+            .child(outline_button("inspect-cloud-machine", if state.loading { "Checking…" } else { "Refresh details" }, self.account.is_some() && !state.loading, t)
+                .a11y_text_button()
                 .on_click(cx.listener(|this, _, _, cx| this.inspect_cloud_machine(cx))));
         if let Some(snapshot) = &state.snapshot {
             section = section.child(label("Last successful inspection", t.text_muted, 11.));
@@ -351,31 +350,30 @@ impl MobileApp {
         }
         let openai = &state.openai;
         let busy = matches!(openai, OpenAiLogin::Starting | OpenAiLogin::Code(_));
-        section = section
-            .child(label("OpenAI sign-in", t.text_strong, 12.))
-            .child(outline_button(
-                "cloud-openai-login",
-                match openai {
-                    OpenAiLogin::Starting => "Getting a sign-in code…",
-                    OpenAiLogin::Code(_) => "Waiting for approval…",
-                    _ => "Sign cloud machine in to OpenAI",
-                },
-                self.account.is_some() && !busy,
-                t,
-            ).on_click(cx.listener(|this, _, _, cx| this.start_openai_login(cx))));
+        let title = match openai {
+            OpenAiLogin::Starting => "Getting a sign-in code…",
+            OpenAiLogin::Code(_) => "Waiting for approval…",
+            _ => "Sign in to OpenAI",
+        };
+        section = section.child(outline_button("cloud-openai-login", title, self.account.is_some() && !busy, t)
+            .text_size(self.provider_font(14., title, 0.)).a11y_text_button()
+            .on_click(cx.listener(|this, _, _, cx| this.start_openai_login(cx))));
         section = match openai {
             OpenAiLogin::Code(code) => section
                 .child(div().id("cloud-openai-code").text_size(crate::system::fs(22.)).text_color(t.text_strong).child(code.clone()))
                 .child(label("Enter this code on the OpenAI page (it's on your clipboard). This screen updates when you approve.", t.text_muted, 11.)),
-            OpenAiLogin::SignedIn => section.child(label("Signed in. Your cloud sessions can use OpenAI again.", t.text_muted, 11.)),
+            OpenAiLogin::SignedIn => section.child(label("Signed in on your original cloud machine.", t.text_muted, 11.)),
             OpenAiLogin::Failed(reason) => section.child(label(reason.clone(), t.error, 11.)),
-            _ => section.child(label("Use this when cloud sessions report an expired or missing OpenAI login. Tokens stay on the cloud machine.", t.text_muted, 11.)),
+            _ => section.child(label("Only signs in the original machine. On-demand chats use logins from your computer.", t.text_secondary, 12.)),
         };
+        if self.account.is_none() || self.directory_workspace() != Workspace::Persistent {
+            return section.into_any_element();
+        }
         section
-            .child(label("For persistent access, credentials must be saved on the cloud machine, not just your phone or laptop. GitHub CLI can fall back to plaintext storage when no keyring is available. Never paste tokens or private keys into chat.", t.text_muted, 11.))
-            .child(outline_button("setup-cloud-github", "Draft GitHub setup request", self.account.is_some(), t)
+            .child(outline_button("setup-cloud-github", "Draft GitHub setup", true, t)
+                .text_size(self.provider_font(14., "Draft GitHub setup", 0.)).a11y_text_button()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if this.offline || this.account.is_none() { return; }
+                    if this.offline || this.account.is_none() || this.directory_workspace() != Workspace::Persistent { return; }
                     // Preserve any draft already in progress. This never sends a message.
                     let existing = this.composer.read(cx).text().to_string();
                     let draft = setup_draft(&existing);
@@ -384,7 +382,7 @@ impl MobileApp {
                     this.screen = Screen::Chat;
                     cx.notify();
                 })))
-            .child(label("Opens a draft for you to review and send. It does not install tools or change credentials automatically.", t.text_muted, 11.))
+            .child(label("Creates a draft for review. GitHub CLI may save credentials as plain text without a keyring. Never paste tokens or private keys into chat.", t.text_secondary, 12.))
             .into_any_element()
     }
 }
@@ -654,6 +652,7 @@ mod tests {
                 resources: None,
             });
             app.screen = Screen::Settings;
+            app.settings_section = Some(settings::Section::Cloud);
             let (_, feedback) = haptics::capture(|| app.inspect_cloud_machine(cx));
             assert!(feedback.is_empty(), "offline inspection must stay silent");
             assert!(

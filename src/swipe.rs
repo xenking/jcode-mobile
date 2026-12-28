@@ -4,6 +4,8 @@
 
 use std::time::{Duration, Instant};
 
+/// Travel before a mostly horizontal movement claims the gesture.
+pub const LOCK: f32 = 24.;
 /// Distance (px) of finger travel that counts as a committed swipe.
 pub const COMMIT: f32 = 120.0;
 /// Creating a session requires continuing beyond an ordinary tab swipe.
@@ -21,6 +23,8 @@ pub struct Swipe {
     dy: f32,
     /// Once scrolling vertically, keep that decision until the gesture ends.
     vertical: bool,
+    /// Show a real neighbor before locking the gesture to horizontal travel.
+    peeking: bool,
     pub active: bool,
     pub last_event: Option<Instant>,
     /// Release animation: (start offset, start time).
@@ -59,11 +63,26 @@ pub enum Release {
 }
 
 impl Swipe {
+    fn reset_travel(&mut self) {
+        self.dx = 0.;
+        self.dy = 0.;
+        self.vertical = false;
+        self.peeking = false;
+        self.active = false;
+        self.last_event = None;
+    }
+
     /// Record a scroll event's phase. Returns true when the event is fling
     /// momentum arriving after the finger lifted.
     pub fn touch_phase(&mut self, phase: gpui::TouchPhase) -> bool {
         match phase {
             gpui::TouchPhase::Started => {
+                // A previous wheel event or a raw lift may have left a
+                // direction lock without a matching scroll end. Repeated
+                // Started events within the same contact keep its travel.
+                if !self.finger {
+                    self.reset_travel();
+                }
                 self.phased = true;
                 self.finger = true;
                 self.spent = false;
@@ -93,6 +112,20 @@ impl Swipe {
         self.finger
     }
 
+    /// A small sideways movement can reveal a tab without claiming a pan
+    /// that might still become vertical. Never call this for drawer/camera
+    /// gestures or an edge with no tab.
+    pub fn peek_neighbor(&mut self) {
+        self.peeking = self.dx.abs() >= 4. && self.dx.abs() > self.dy.abs() * 2.;
+        if self.peeking {
+            self.finish_settle();
+        }
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.peeking || self.active
+    }
+
     pub fn spent(&self) -> bool {
         self.spent
     }
@@ -119,7 +152,7 @@ impl Swipe {
     /// Destination direction and progress toward committing, only while dragging.
     /// Missing neighbors and vertical scrolling never advertise navigation.
     pub fn preview(&self, can_prev: bool, can_next: bool) -> Option<(i32, f32)> {
-        if !self.active {
+        if !self.dragging() {
             return None;
         }
         let direction = if self.dx < 0.0 && can_next {
@@ -143,27 +176,22 @@ impl Swipe {
         } else {
             self.offset(width, can_prev, can_next, now).0
         };
-        self.dx = 0.0;
-        self.dy = 0.0;
-        self.vertical = false;
-        self.active = false;
-        self.last_event = None;
+        self.reset_travel();
         self.settle = (!landing && from != 0.0).then_some((from, now));
         self.switch_settle = (landing && from != 0.0).then_some((from, now));
     }
 
     /// Feeds a scroll delta. Returns true when the gesture is horizontal and was consumed.
     pub fn feed(&mut self, dx: f32, dy: f32, now: Instant) -> bool {
-        // A held finger may pause as long as it likes without starting over.
-        if !self.finger
+        self.peeking = false;
+        // Only an unphased wheel needs an idle timeout. On a touch lift the
+        // finger flag is already clear when we receive the final delta.
+        if !self.phased
             && self
                 .last_event
                 .is_some_and(|last| now.duration_since(last) > IDLE_END)
         {
-            self.dx = 0.0;
-            self.dy = 0.0;
-            self.active = false;
-            self.vertical = false;
+            self.reset_travel();
         }
         self.last_event = Some(now);
         if self.vertical {
@@ -172,7 +200,7 @@ impl Swipe {
         if !self.active {
             self.dx += dx;
             self.dy += dy;
-            if self.dx.abs() > 24.0 && self.dx.abs() > self.dy.abs() * 2.0 {
+            if self.dx.abs() > LOCK && self.dx.abs() > self.dy.abs() * 2.0 {
                 self.active = true;
                 self.settle = None;
                 self.switch_settle = None;
@@ -191,12 +219,8 @@ impl Swipe {
     /// Ends the gesture. `can_prev`/`can_next` say whether a neighbor exists.
     pub fn release(&mut self, width: f32, can_prev: bool, can_next: bool, now: Instant) -> Release {
         let dx = self.dx;
-        let was = self.active;
-        self.active = false;
-        self.dx = 0.0;
-        self.dy = 0.0;
-        self.vertical = false;
-        self.last_event = None;
+        let was = self.dragging();
+        self.reset_travel();
         if !was {
             return Release::Cancel;
         }
@@ -260,7 +284,7 @@ impl Swipe {
             }
             return (from * (1.0 - ease_out_cubic(t)), true);
         }
-        if reduce_motion && !self.active {
+        if reduce_motion && !self.dragging() {
             self.settle = None;
             return (0.0, false);
         }
@@ -284,7 +308,7 @@ impl Swipe {
         can_next: bool,
         now: Instant,
     ) -> (f32, bool) {
-        if self.active {
+        if self.dragging() {
             // Edges with no neighbor resist much harder.
             let edge = (self.dx > 0.0 && !can_prev) || (self.dx < 0.0 && !can_next);
             let r = resist(self.dx, width);
@@ -305,6 +329,28 @@ impl Swipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_peek_reveals_before_lock_and_settles_without_navigation() {
+        let now = Instant::now();
+        for sign in [-1., 1.] {
+            let mut s = Swipe::default();
+            assert!(!s.feed(sign * 3., 0., now));
+            s.peek_neighbor();
+            assert!(!s.dragging());
+            assert!(!s.feed(sign, 0., now));
+            s.peek_neighbor();
+            assert!(s.dragging() && !s.active);
+            let offset = s.panel_offset(390., true, true, now).0;
+            assert_eq!(offset.signum(), sign);
+            assert!(matches!(s.release(390., true, true, now), Release::Cancel));
+            assert!(!s.dragging());
+            if !crate::system::reduce_motion() {
+                assert_eq!(s.panel_offset(390., true, true, now).0, offset);
+            }
+            assert_eq!(s.panel_offset(390., true, true, now + SETTLE), (0., false));
+        }
+    }
 
     #[test]
     fn fresh_vertical_pan_drops_preview_after_switch_or_snap_back() {
@@ -775,6 +821,25 @@ mod tests {
         // The next finger starts clean.
         assert!(!s.touch_phase(gpui::TouchPhase::Started));
         assert!(!s.spent() && s.finger_down());
+    }
+
+    #[test]
+    fn first_touch_after_wheel_scroll_peeks_and_commits_even_after_a_pause() {
+        let now = Instant::now();
+        let lift = now + IDLE_END * 5;
+        for (dx, direction) in [(-COMMIT, 1), (COMMIT, -1)] {
+            let mut s = Swipe::default();
+            assert!(!s.feed(0., 30., now));
+            assert!(!s.touch_phase(gpui::TouchPhase::Started));
+            assert!(!s.feed(dx / 10., 0., now));
+            s.peek_neighbor();
+            assert!(s.dragging() && !s.active);
+            assert!(s.feed(dx * 0.9, 0., now));
+            // Match panel_wheel: the touch ends before the last delta arrives.
+            assert!(!s.touch_phase(gpui::TouchPhase::Ended));
+            assert!(s.feed(0., 0., lift));
+            assert!(matches!(s.release(390., true, true, lift), Release::Switch(d) if d == direction));
+        }
     }
 
     #[test]

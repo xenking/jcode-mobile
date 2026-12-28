@@ -1,8 +1,27 @@
 #!/usr/bin/env bash
 # Build jcode-mobile for a real iPhone from Linux and package an .ipa.
-# Usage: scripts/ios-bundle.sh [--install]
+# Usage: scripts/ios-bundle.sh [--install | --testflight]
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+# A managed build passes just the number. Direct signing can read ASC here.
+ORDINAL_PLIST=
+LOCKED=()
+if [ "${1:-}" = "--testflight" ]; then
+  if [[ -n ${SIM:-}${GPUI_LOCAL:-}${NO_IOS_EXT:-} ]]; then
+    echo 'TestFlight requires the locked device build and all extensions.' >&2
+    exit 1
+  fi
+  LOCKED=(--locked)
+  SOURCE=$(python3 scripts/testflight_source.py)
+  echo "TestFlight source: $SOURCE"
+  TESTFLIGHT_ORDINAL="${TESTFLIGHT_ORDINAL-$(python3 scripts/testflight_ordinal.py)}"
+  [[ $TESTFLIGHT_ORDINAL =~ ^[1-9][0-9]{0,8}$ ]] || { echo 'Invalid TESTFLIGHT_ORDINAL' >&2; exit 1; }
+  ORDINAL_PLIST="
+  <key>JcodeTestFlightOrdinal</key><string>$TESTFLIGHT_ORDINAL</string>
+  <key>JcodeSourceRevision</key><string>${SOURCE% *}</string>
+  <key>JcodeSourceSHA256</key><string>${SOURCE#* }</string>"
+fi
 
 # SIM=1 builds for the iOS Simulator (aarch64-apple-ios-sim). On macOS it uses
 # Xcode's toolchain directly; extensions and signing are skipped.
@@ -25,7 +44,7 @@ if [ -n "${GPUI_LOCAL:-}" ]; then
   # gpui-thinking-orbs pulls gpui through [patch.crates-io]; point it at the same checkout.
   PATCH+=(--config "patch.crates-io.gpui.path='$G/gpui'")
 fi
-${CARGO:-cargo} build --target "$TARGET" --release ${PATCH[@]+"${PATCH[@]}"}
+${CARGO:-cargo} build --target "$TARGET" --release ${LOCKED[@]+"${LOCKED[@]}"} ${PATCH[@]+"${PATCH[@]}"}
 
 OUT=target/ios
 APP="$OUT/Payload/JcodeMobile.app"
@@ -40,12 +59,12 @@ cat > "$APP/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>sh.jcode.mobile.rust</string>
-  <key>CFBundleName</key><string>jcode (Rust)</string>
-  <key>CFBundleDisplayName</key><string>jcode rs</string>
+  <key>CFBundleName</key><string>Jcode Mobile</string>
+  <key>CFBundleDisplayName</key><string>Jcode Mobile</string>
   <key>CFBundleExecutable</key><string>jcode-mobile</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
+  <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>$ORDINAL_PLIST
   <key>CFBundleSupportedPlatforms</key><array><string>$PLATFORM</string></array>
   <key>MinimumOSVersion</key><string>15.0</string>
   <key>UIDeviceFamily</key><array><integer>1</integer></array>
@@ -63,8 +82,11 @@ cat > "$APP/Info.plist" <<PLIST
     </dict>
   </dict>
   <key>ITSAppUsesNonExemptEncryption</key><false/>
-  <key>NSMicrophoneUsageDescription</key><string>Record a voice message and transcribe it into your draft using your Jcode account.</string>
-  <key>NSCameraUsageDescription</key><string>Take a photo to attach to a message you send to Jcode.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Record sound for videos you attach. When you dictate a message, Jcode sends your audio to Nari to transcribe it into your draft.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Receive ring swipes from your computer when Follow my ring is on, or connect directly to the Private Firefox computer you pair in Settings.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>Connect your Even R1 ring and G2 glasses, so swipes change chats and the glasses show the open one.</string>
+  <key>NSCameraUsageDescription</key><string>Show a live preview for photo or video attachments, or scan your computer’s Private Firefox pairing code in Settings.</string>
+  <key>NSFaceIDUsageDescription</key><string>Verify it’s you before pairing, controlling private Firefox, or requesting a saved address or payment card shortcut.</string>
   <key>DTPlatformName</key><string>iphoneos</string>
   <key>DTPlatformVersion</key><string>27.1</string>
   <key>DTPlatformBuild</key><string>24A94232</string>
@@ -109,6 +131,8 @@ PLIST
 
 SIGN="$HOME/.appstoreconnect/signing"
 if [ "${1:-}" = "--testflight" ]; then
+  CHECK=$(python3 scripts/testflight_source.py "$APP/jcode-mobile")
+  [[ $CHECK == "$SOURCE" ]] || { echo 'TestFlight inputs changed during the build. Rebuild.' >&2; exit 1; }
   # Keep the unstripped binary for crash symbolication (scripts/crash_fetch.py).
   mkdir -p "$HOME/.appstoreconnect/builds/$BUILD_NUMBER"
   cp "target/$TARGET/release/jcode-mobile" "$HOME/.appstoreconnect/builds/$BUILD_NUMBER/jcode-mobile"

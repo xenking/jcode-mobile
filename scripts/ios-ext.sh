@@ -43,6 +43,7 @@ HEAD='<?xml version="1.0" encoding="UTF-8"?>
 FW="$APP/Frameworks/JcodeBridge.framework"
 mkdir -p "$FW"
 cp "$BIN/libJcodeBridge.dylib" "$FW/JcodeBridge"
+cp ios-res/JcodeBridge.xcprivacy "$FW/PrivacyInfo.xcprivacy"
 { echo "$HEAD"; plist_common "$APP_ID.bridge" JcodeBridge JcodeBridge FMWK
   echo '  <key>MinimumOSVersion</key><string>15.0</string>'; echo '</dict></plist>'; } > "$FW/Info.plist"
 
@@ -50,7 +51,7 @@ cp "$BIN/libJcodeBridge.dylib" "$FW/JcodeBridge"
 LIVE="$APP/PlugIns/JcodeLive.appex"
 mkdir -p "$LIVE"
 cp "$BIN/JcodeLive" "$LIVE/JcodeLive"
-{ echo "$HEAD"; plist_common "$APP_ID.live" JcodeLive "jcode" XPC!
+{ echo "$HEAD"; plist_common "$APP_ID.live" JcodeLive "Jcode Mobile" XPC!
   cat <<'PLIST'
   <key>MinimumOSVersion</key><string>16.2</string>
   <key>NSExtension</key><dict>
@@ -64,7 +65,7 @@ PLIST
 SHARE="$APP/PlugIns/JcodeShare.appex"
 mkdir -p "$SHARE"
 cp "$BIN/JcodeShare" "$SHARE/JcodeShare"
-{ echo "$HEAD"; plist_common "$APP_ID.share" JcodeShare "jcode" XPC!
+{ echo "$HEAD"; plist_common "$APP_ID.share" JcodeShare "Jcode Mobile" XPC!
   cat <<'PLIST'
   <key>MinimumOSVersion</key><string>15.0</string>
   <key>NSExtension</key><dict>

@@ -21,6 +21,9 @@ const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
 // A spare is speculative, not a user-visible cold startup. Do not let an
 // abandoned refill keep an evicted master alive for the cold-start allowance.
 const SPARE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+// Let a nearly ready hello finish, but don't queue a tab behind a stalled
+// background launch. The spare's own cleanup deadline is independent.
+const SPARE_HANDOFF_GRACE: Duration = Duration::from_millis(250);
 /// Tighter liveness probe budget for foreground revalidation. Real iOS
 /// `master_revalidated` p95/max is ~256ms, while dead sockets after iOS
 /// background suspension previously blocked for the full 2s spare budget.
@@ -103,7 +106,7 @@ pub struct CloudSsh(Arc<Master>);
 
 /// A single unattached, handshaken API channel per cached SSH master.
 /// Taking a spare transfers ownership, never shares a session between tabs.
-/// Refilling is best-effort and never delays a foreground connection.
+/// Refilling is best-effort. A foreground open can briefly join a refill.
 #[derive(Clone)]
 pub(crate) struct PreparedSsh(Arc<PreparedInner>);
 
@@ -177,7 +180,10 @@ impl PreparedSsh {
             }
             _ => {
                 let adopted = in_flight.and_then(|rx| {
-                    match rx.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+                    // Dropping the receiver on timeout lets the worker keep a
+                    // late success as the next spare, never a second session.
+                    let grace = timeout.min(SPARE_HANDOFF_GRACE).saturating_sub(started.elapsed());
+                    match rx.recv_timeout(grace) {
                         Ok(Ok(client)) if !client.is_closed() && !self.0.ssh.is_closed() => {
                             Some(Ok(client))
                         }
@@ -318,6 +324,30 @@ struct Master {
     closed: Arc<AtomicBool>,
 }
 
+/// Does not expose channels. Dropping this handle interrupts a pending handshake.
+struct PendingAuth {
+    master: Master,
+    connected: mpsc::Receiver<Result<()>>,
+    deadline: Instant,
+}
+
+impl PendingAuth {
+    fn finish(self) -> Result<CloudSsh> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        match self.connected.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(CloudSsh(Arc::new(self.master))),
+            Ok(Err(e)) => Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::new(
+                ErrorKind::StartupTimeout,
+                "SSH authentication timed out",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(failed("SSH runtime exited during authentication"))
+            }
+        }
+    }
+}
+
 impl Drop for Master {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Stop);
@@ -338,6 +368,7 @@ enum Command {
         reply: mpsc::Sender<std::result::Result<Vec<u8>, String>>,
     },
     Open {
+        command: &'static str,
         deadline: Instant,
         reply: mpsc::Sender<Result<ApiChannel>>,
     },
@@ -348,6 +379,13 @@ struct ApiChannel {
     incoming: mpsc::Receiver<Vec<u8>>,
     startup_failed: Arc<AtomicBool>,
     outgoing: tokio::sync::mpsc::UnboundedSender<Outgoing>,
+}
+
+/// Raw bytes of one built-in remote command. `outgoing` returns false once closed.
+/// Dropping it closes only this channel, never the shared master.
+pub(crate) struct Lines {
+    pub incoming: mpsc::Receiver<Vec<u8>>,
+    pub outgoing: Box<dyn Fn(Vec<u8>) -> bool + Send>,
 }
 
 enum Outgoing {
@@ -427,7 +465,18 @@ impl CloudSsh {
 
     /// Same as [`Self::connect`] with a caller-chosen authentication budget.
     pub fn connect_timeout(target: CloudTarget, key: CloudSshKey, auth_timeout: Duration) -> Result<Self> {
+        Self::start_auth(target, key, auth_timeout)?.finish()
+    }
+
+    fn start_auth(
+        target: CloudTarget,
+        key: CloudSshKey,
+        auth_timeout: Duration,
+    ) -> Result<PendingAuth> {
         let keys = pins(&target)?;
+        let deadline = Instant::now()
+            .checked_add(auth_timeout.saturating_add(Duration::from_millis(250)))
+            .ok_or_else(|| Error::new(ErrorKind::InvalidOption, "SSH auth timeout is too large"))?;
         let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let (ready, connected) = mpsc::channel();
         let closed = Arc::new(AtomicBool::new(false));
@@ -446,7 +495,7 @@ impl CloudSsh {
             runtime.block_on(async move {
                 let mismatch = Arc::new(AtomicBool::new(false));
                 let t0 = Instant::now();
-                let authenticated = tokio::time::timeout(auth_timeout, async {
+                let authenticating = tokio::time::timeout(auth_timeout, async {
                     let config = Arc::new(russh::client::Config {
                         // API hello and commands are small, latency-sensitive
                         // frames. Do not wait for Nagle/delayed-ACK batching.
@@ -486,7 +535,13 @@ impl CloudSsh {
                     }
                     trace("ssh authenticated", t0);
                     Ok(session)
-                }).await;
+                });
+                let authenticated = tokio::select! {
+                    result = authenticating => result,
+                    // Until authentication succeeds only this opener owns the
+                    // sender. Abandon a pending handshake if setup fails.
+                    _ = requests.recv() => return,
+                };
                 let session = match authenticated {
                     Ok(Ok(session)) => Arc::new(session),
                     result => {
@@ -548,7 +603,7 @@ impl CloudSsh {
                                     });
                                 });
                             }
-                            Some(Command::Open { deadline, reply }) => {
+                            Some(Command::Open { command, deadline, reply }) => {
                                 let session = session.clone();
                                 tokio::spawn(async move {
                                     let t_open = Instant::now();
@@ -570,7 +625,7 @@ impl CloudSsh {
                                             // No exec reply wait: the API hello is pipelined
                                             // behind it (saves one round trip). A refused exec
                                             // closes the channel, so hello still fails cleanly.
-                                            channel.exec(false, REMOTE_COMMAND).await
+                                            channel.exec(false, command).await
                                                 .map_err(|e| failed(format!("SSH API exec failed: {e}")))?;
                                             Ok(channel)
                                         },
@@ -606,17 +661,7 @@ impl CloudSsh {
                 // their incoming senders so every SDK reader sees EOF.
             });
         }).map_err(|e| failed(e.to_string()))?;
-        match connected.recv_timeout(auth_timeout + Duration::from_millis(250)) {
-            Ok(Ok(())) => Ok(Self(Arc::new(Master { commands, closed }))),
-            Ok(Err(e)) => Err(e),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::new(
-                ErrorKind::StartupTimeout,
-                "SSH authentication timed out",
-            )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(failed("SSH runtime exited during authentication"))
-            }
-        }
+        Ok(PendingAuth { master: Master { commands, closed }, connected, deadline })
     }
 
     pub(crate) fn same_connection(&self, other: &Self) -> bool {
@@ -682,6 +727,23 @@ impl CloudSsh {
             .map(|(client, _)| client)
     }
 
+    /// Run a fixed command from this crate and exchange raw bytes with it.
+    pub(crate) fn open_lines(&self, command: &'static str) -> Result<Lines> {
+        let (reply, result) = mpsc::channel();
+        self.0
+            .commands
+            .send(Command::Open { command, deadline: Instant::now() + OPEN_TIMEOUT, reply })
+            .map_err(|_| Error::new(ErrorKind::Disconnected, "SSH master closed"))?;
+        let ApiChannel { incoming, outgoing, .. } =
+            result.recv_timeout(OPEN_TIMEOUT).map_err(|_| startup_timeout())??;
+        let master = self.clone();
+        let outgoing = Box::new(move |bytes| {
+            let _keep_connected = &master;
+            outgoing.send(Outgoing::Data(bytes)).is_ok()
+        });
+        Ok(Lines { incoming, outgoing })
+    }
+
     fn open_prepared_client_timeout(&self, timeout: Duration) -> Result<PreparedApiClient> {
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
             Error::new(
@@ -695,7 +757,7 @@ impl CloudSsh {
         let (reply, result) = mpsc::channel();
         self.0
             .commands
-            .send(Command::Open { deadline, reply })
+            .send(Command::Open { command: REMOTE_COMMAND, deadline, reply })
             .map_err(|_| Error::new(ErrorKind::Disconnected, "SSH master closed"))?;
         let channel = match result.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         {
@@ -706,6 +768,7 @@ impl CloudSsh {
             }
         };
         let startup_failed = channel.startup_failed.clone();
+        let outgoing = channel.outgoing.clone();
         let transport = ApiTransport {
             channel,
             master: self.clone(),
@@ -724,11 +787,11 @@ impl CloudSsh {
                     Box::new(transport),
                     ConnectOptions {
                         socket_path: Some(std::path::PathBuf::new()),
-                        client_name: format!("{}/{}", crate::cloud::CLIENT_NAME, env!("CARGO_PKG_VERSION")),
+                        client_name: crate::cloud::sdk_client_name(),
                         ensure_runtime: false,
                         supports_user_response: false,
                         supports_applets: false,
-                        supports_inline_html: false,
+                        supports_inline_html: crate::inline_html::available(),
                         request_timeout: Some(REQUEST_TIMEOUT),
                     },
                 );
@@ -739,13 +802,7 @@ impl CloudSsh {
         match connected.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(result) => result
                 .map(|client| (client, shutdown))
-                .map_err(|error| {
-                    if startup_failed.load(Ordering::Acquire) {
-                        Error::new(ErrorKind::StartupFailed, CLOUD_LAUNCH_FAILED)
-                    } else {
-                        error
-                    }
-                }),
+                .map_err(|error| hello_error(error, &startup_failed, &outgoing)),
             Err(error) => {
                 shutdown();
                 match error {
@@ -761,6 +818,22 @@ impl CloudSsh {
 // credentials. A rejected launcher is actionable and must not trigger cloud
 // reprovisioning and six exponential reconnect delays.
 const CLOUD_LAUNCH_FAILED: &str = "Jcode could not start the cloud session. The cloud companion may need an update or serverless sign-in. Update Jcode on the cloud workspace and reconnect.";
+
+fn hello_error(
+    error: Error,
+    startup_failed: &AtomicBool,
+    outgoing: &tokio::sync::mpsc::UnboundedSender<Outgoing>,
+) -> Error {
+    if startup_failed.load(Ordering::Acquire) {
+        return Error::new(ErrorKind::StartupFailed, CLOUD_LAUNCH_FAILED);
+    }
+    // The hello write can hit a broken pipe before the SDK reader sees EOF.
+    // Both indicate the same disconnect, but a live transport error does not.
+    if error.kind == ErrorKind::Transport && outgoing.is_closed() {
+        return Error::new(ErrorKind::Disconnected, "SSH API channel closed");
+    }
+    error
+}
 
 async fn pump_channel(
     mut channel: russh::Channel<russh::client::Msg>,
@@ -1222,6 +1295,19 @@ mod tests {
     }
 
     #[test]
+    fn hello_write_racing_eof_preserves_launch_and_protocol_errors() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let failed = AtomicBool::new(false);
+        let classify = |kind| hello_error(Error::new(kind, "fixture"), &failed, &tx);
+        assert_eq!(classify(ErrorKind::Transport).kind, ErrorKind::Transport);
+        drop(rx);
+        assert_eq!(classify(ErrorKind::Transport).kind, ErrorKind::Disconnected);
+        assert_eq!(classify(ErrorKind::Protocol).kind, ErrorKind::Protocol);
+        failed.store(true, Ordering::Release);
+        assert_eq!(classify(ErrorKind::Transport).kind, ErrorKind::StartupFailed);
+    }
+
+    #[test]
     fn clean_api_stream_closure_remains_a_transient_disconnect() {
         let (server, target, key) = Server::start(false, Duration::ZERO);
         server.counts.launch_behavior.store(3, Ordering::Release);
@@ -1508,13 +1594,70 @@ mod tests {
     }
 
     #[test]
+    fn nearly_ready_refill_can_still_supply_the_foreground_client() {
+        let (server, target, key) = Server::start_with_options(
+            false,
+            Duration::ZERO,
+            None,
+            Duration::from_millis(50),
+            false,
+        );
+        let prepared = PreparedSsh::new(CloudSsh::connect(target, key).unwrap());
+        prepared.refill();
+        wait_until(|| server.counts.hellos.load(Ordering::Relaxed) == 1);
+        // Only that first process can complete startup. Reject later execs,
+        // including automatic replenishment after the handoff.
+        server.counts.launch_behavior.store(1, Ordering::Release);
+        let client = prepared.open_client().unwrap();
+        client.ping().unwrap();
+        assert_eq!(server.counts.hellos.load(Ordering::Relaxed), 1);
+        drop(client);
+        drop(prepared);
+        server.finish();
+    }
+
+    #[test]
+    fn late_refill_is_still_available_to_the_next_tab() {
+        let (server, target, key) = Server::start_with_options(
+            false,
+            Duration::ZERO,
+            None,
+            SPARE_HANDOFF_GRACE + Duration::from_millis(100),
+            false,
+        );
+        let prepared = PreparedSsh::new(CloudSsh::connect(target, key).unwrap());
+        prepared.refill();
+        wait_until(|| server.counts.hellos.load(Ordering::Relaxed) == 1);
+        let first = prepared.open_client().unwrap();
+        wait_until(|| prepared.0.state.lock().unwrap().spare.is_some());
+        prepared.0.state.lock().unwrap().filling = true; // Don't replenish in this check.
+        let second = prepared.open_client_timeout(Duration::ZERO).unwrap();
+        first.attach_session("first").unwrap();
+        second.attach_session("second").unwrap();
+        assert_eq!(first.get_history("first").unwrap()[0].content, "first");
+        assert_eq!(second.get_history("second").unwrap()[0].content, "second");
+        assert_eq!(server.counts.hellos.load(Ordering::Relaxed), 2);
+        assert_eq!(server.counts.authenticated.load(Ordering::Relaxed), 1);
+        drop(first);
+        drop(second);
+        drop(prepared);
+        server.finish();
+    }
+
+    #[test]
     fn blocked_refill_never_blocks_foreground_or_retains_evicted_cache() {
         let (server, target, key) = Server::start(true, Duration::ZERO);
         let prepared = PreparedSsh::new(CloudSsh::connect(target, key).unwrap());
         prepared.refill();
-        wait_until(|| server.counts.channels.load(Ordering::Relaxed) == 1);
-        let client = prepared.open_client().unwrap();
+        wait_until(|| server.counts.hellos.load(Ordering::Relaxed) == 1);
+        // The first hello never answers. Merely observing `filling` can
+        // mistake a replacement refill after its timeout for the original.
+        let client = prepared
+            .open_client_timeout(Duration::from_secs(1))
+            .expect("a stalled spare consumed the foreground startup budget");
         client.ping().unwrap();
+        assert_eq!(server.counts.authenticated.load(Ordering::Relaxed), 1);
+        assert_eq!(server.counts.hellos.load(Ordering::Relaxed), 2);
         assert!(prepared.0.state.lock().unwrap().filling);
         let owner = Arc::downgrade(&prepared.0);
         drop(prepared);

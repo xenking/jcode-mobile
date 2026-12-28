@@ -10,7 +10,7 @@ impl MobileApp {
         let sid = session.session_id.as_deref()?;
         if self.account.is_none()
             || sid.trim().is_empty()
-            || self.startup_dismissed.contains(sid)
+            || self.synced.layout.history.dismissed(sid)
             || self.session.session_id.as_deref() == Some(sid)
             || self
                 .parked
@@ -36,12 +36,15 @@ impl MobileApp {
             connection: None,
             preview_composer,
             scroll: ScrollHandle::new(),
+            todos_expanded: false,
+            todo_scroll: ScrollHandle::new(),
             draft: InputDraft::default(),
             follow: true,
             preview_activity_orb: cx.new(|_| inline_orb()),
             preview_status_orb: cx.new(|_| inline_orb()),
             auto_send: None,
-            expanded_tools: Default::default(),
+            auto_send_path: self.phone_path_epoch,
+            expanded_notices: Default::default(),
             attachments: vec![],
         });
         Some(id)

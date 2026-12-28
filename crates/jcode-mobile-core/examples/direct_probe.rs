@@ -8,6 +8,7 @@
 //! The pairing code is consumed; the token stays in memory and is never printed.
 //! `JCODE_PROBE_PROMPT` overrides the prompt and `JCODE_PROBE_SLOW_PROMPT` the
 //! prompt used to exercise stop and queueing (a provider that streams slowly).
+//! `JCODE_PROBE_WAV` optionally transcribes a WAV on the paired daemon.
 use jcode_mobile_core::{
     Account, direct,
     connection::{Config, Connection, Request},
@@ -70,6 +71,19 @@ fn main() {
         Err(e) => println!("PAIR reuse refused: {e}"),
     }
 
+    if let Some(path) = std::env::var_os("JCODE_PROBE_WAV") {
+        use jcode_mobile_core::jcode_sdk::{ConnectOptions, JcodeClient};
+        let client = JcodeClient::connect_paired_harness(
+            direct::origin(&account).expect("direct origin"),
+            &account.api_key,
+            ConnectOptions { ensure_runtime: false, ..Default::default() },
+        ).expect("transcription connection");
+        let result = client.transcribe_audio(std::fs::read(path).expect("read WAV"), None)
+            .expect("transcription response");
+        assert!(!result.trim().is_empty(), "empty transcription");
+        println!("TRANSCRIBE ok characters={}", result.chars().count());
+    }
+
     if let Ok(attach) = std::env::var("JCODE_PROBE_ATTACH") {
         // Read-only: attach an existing session, list sessions, send nothing, create nothing.
         let (conn, rx, mut state) = connect(&account, Some(attach.clone()));
@@ -82,11 +96,17 @@ fn main() {
             }
             state.apply(output);
             attached = state.session_id.as_deref() == Some(attach.as_str()) && state.phase == ConnectionPhase::Connected;
-            if attached && hello.is_some() {
+            if (attached && hello.is_some() && state.history_loaded)
+                || matches!(state.phase, ConnectionPhase::Failed { .. })
+            {
                 break;
             }
         }
-        println!("ATTACH ok={attached} phase={:?} history_entries={} processing={}", state.phase, state.transcript.len(), state.is_processing);
+        println!("ATTACH ok={attached} phase={:?} history_loaded={} history_entries={} processing={}", state.phase, state.history_loaded, state.transcript.len(), state.is_processing);
+        if matches!(state.phase, ConnectionPhase::Failed { .. }) {
+            conn.stop();
+            return;
+        }
         if let Some((major, server, caps)) = &hello {
             println!("HELLO api_major={major} server={server} capabilities={caps:?} app_pin_minor={}", jcode_mobile_core::jcode_sdk::api::API_VERSION_MINOR);
         } else {
@@ -196,12 +216,19 @@ fn main() {
         println!("ASK replay_after_reconnect={replayed} processing={}", s2.is_processing);
         // 3. A typed/selected answer unparks the turn.
         if let Some(a) = s2.pending_asks.first().cloned() {
-            let answer = AskAnswer { selected: vec!["Red".into()], other: Some("typed note".into()), ..Default::default() };
+            let selected = a.questions.first().and_then(|q| q.options.first())
+                .map(|option| option.label.clone()).into_iter().collect();
+            let other = a.questions.first().filter(|q| q.allow_other).map(|_| "typed note".into());
+            let answer = AskAnswer { selected, other, ..Default::default() };
             s2.apply_intent(LocalIntent::AskAnswered(a.request_id.clone()));
             c2.send(|id| Request::AnswerAsk { id, request_id: a.request_id, response: AskResponse { answers: Some(vec![answer]), revision: a.revision, ..Default::default() } });
         }
         let t = Instant::now();
-        let resumed = pump(&r2, &mut s2, Duration::from_secs(30), |s| !s.is_processing && last_assistant(s).contains("pong"));
+        let resumed = pump(&r2, &mut s2, Duration::from_secs(30), |s| {
+            !s.is_processing && s.pending_asks.is_empty() && s.transcript.iter().any(|entry| {
+                entry.tool_calls.iter().any(|tool| tool.name == "ask" && tool.status == jcode_mobile_core::ToolStatus::Succeeded)
+            })
+        });
         let tool = s2.transcript.iter().flat_map(|e| e.tool_calls.iter()).find(|t| t.name == "ask").map(|t| (format!("{:?}", t.status), t.output.chars().take(120).collect::<String>()));
         println!("ASK answered turn_resumed={resumed} in {:?} tool={tool:?}", t.elapsed());
         // 4. Declining also unparks it.
